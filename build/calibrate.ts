@@ -1,8 +1,9 @@
-// Phase 0 of the reach contract: run the labelled fixtures through Jev with the
-// mod's own state and questions, print what the thresholds would do, and the
+// Phase 0 of the reach contract: run the labelled fixtures through the judge with
+// the mod's own state and questions, print what the thresholds would do, and the
 // rows they get wrong. Costs about $0.001 a run.
-//   node build/calibrate.ts tests/fixtures/reach-calls.json
-// The key comes from HCP_TYPESAFE_API_KEY, else its line in ~/.claude/.env; it is never printed.
+//   node build/calibrate.ts tests/fixtures/reach-calls.json [jev|gemini]
+// The key comes from HCP_TYPESAFE_API_KEY (Jev) or HCP_GEMINI_API_KEY (Gemini's
+// Decisions API), else its line in ~/.claude/.env; it is never printed.
 
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -16,27 +17,42 @@ type Fixture = {
   grants: { fits: boolean; grant: GrantFacts; call: { channel: string; audience: string[]; content: string } }[]
 }
 
+const judge = process.argv[3] === 'gemini' ? 'gemini' : 'jev'
+const keyName = judge === 'gemini' ? 'HCP_GEMINI_API_KEY' : 'HCP_TYPESAFE_API_KEY'
 const key =
-  process.env.HCP_TYPESAFE_API_KEY ??
+  process.env[keyName] ??
   readFileSync(`${homedir()}/.claude/.env`, 'utf8')
     .split('\n')
-    .find(line => line.startsWith('HCP_TYPESAFE_API_KEY='))
-    ?.slice('HCP_TYPESAFE_API_KEY='.length)
+    .find(line => line.startsWith(`${keyName}=`))
+    ?.slice(keyName.length + 1)
     .replace(/^["']|["']$/g, '')
-if (!key) throw new Error('no HCP_TYPESAFE_API_KEY')
+if (!key) throw new Error(`no ${keyName}`)
+// As hooks/ports.ts sends them.
+const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions'
+const GEMINI_MODEL = 'gemini-decision-1'
 
 const fixture = JSON.parse(readFileSync(process.argv[2] ?? 'tests/fixtures/reach-calls.json', 'utf8')) as Fixture
 let tokens = 0
 
 async function ask(state: unknown, questions: Record<string, unknown>): Promise<Record<string, number[]>> {
-  const response = await fetch(JEV_ENDPOINT, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-    body: JSON.stringify({ model: JEV_MODEL, state, questions }),
-  })
-  if (!response.ok) throw new Error(`Jev HTTP ${response.status}`)
-  const { answers, usage } = (await response.json()) as { answers: Record<string, { noul?: number }>; usage?: { input_tokens?: number } }
-  tokens += usage?.input_tokens ?? 0
+  const response =
+    judge === 'gemini'
+      ? await fetch(GEMINI_ENDPOINT, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-goog-api-key': key! },
+          body: JSON.stringify({ model: GEMINI_MODEL, input: JSON.stringify(state), questions }),
+        })
+      : await fetch(JEV_ENDPOINT, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+          body: JSON.stringify({ model: JEV_MODEL, state, questions }),
+        })
+  if (!response.ok) throw new Error(`${judge} HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`)
+  const { answers, usage } = (await response.json()) as {
+    answers: Record<string, { noul?: number }>
+    usage?: { input_tokens?: number; total_input_tokens?: number }
+  }
+  tokens += usage?.input_tokens ?? usage?.total_input_tokens ?? 0
 
   return Object.fromEntries(Object.entries(answers).map(([k, a]) => [k, [a.noul ?? 0]]))
 }
@@ -77,4 +93,4 @@ for (const pair of fixture.grants) {
   )
 }
 console.log(`  passed when it shouldn't: ${wrongPass}; held when a grant should cover it: ${wrongHold}`)
-console.log(`\n${tokens} input tokens ≈ $${(tokens * 0.042e-6).toFixed(5)}`)
+console.log(`\n${judge}: ${tokens} input tokens ≈ $${(tokens * (judge === 'gemini' ? 0.1e-6 : 0.042e-6)).toFixed(5)}`)

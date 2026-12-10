@@ -14,8 +14,10 @@ import type { ReachInput } from './reach'
 
 type Engine = EngineInterface
 
-/** Who estimates: Jev (falling back to haiku), haiku alone, or nobody (rules and tags only). */
-export type Judge = 'jev' | 'haiku' | 'off'
+/** Who estimates: Jev or Gemini (each falling back to haiku), haiku alone, or nobody (rules and tags only). */
+export type Judge = 'jev' | 'gemini' | 'haiku' | 'off'
+
+export const JUDGES: readonly Judge[] = ['jev', 'gemini', 'haiku', 'off']
 
 export const KEY_NAME = 'HCP_TYPESAFE_API_KEY'
 
@@ -23,6 +25,13 @@ const USD_PER_JEV_TOKEN = 0.042e-6
 const HAIKU_USD = { input: 1e-6, output: 5e-6 }
 const JEV_TIMEOUT_MS = 4000
 const HAIKU_TIMEOUT_MS = 8000
+
+// Google's Decisions API: like Jev, one shared input and many questions, each answered
+// with a calibrated probability and no generated text. Only input tokens are billed.
+export const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions'
+export const GEMINI_MODEL = 'gemini-decision-1'
+const USD_PER_GEMINI_TOKEN = 0.1e-6
+const GEMINI_TIMEOUT_MS = 4000
 
 /** Rejects when `work` hasn't settled in `ms`: the host's fetch has no deadline of its own. */
 export function within<T>($: Engine, ms: number, work: Promise<T>): Promise<T> {
@@ -92,6 +101,34 @@ async function haikuDecide($: Engine, state: unknown, questions: Record<string, 
   return { distributions, costUsd: (usage.input_tokens ?? 0) * HAIKU_USD.input + (usage.output_tokens ?? 0) * HAIKU_USD.output }
 }
 
+/**
+ * Gemini as the judge, through the Decisions API: the state is the shared
+ * input (as JSON text, so a question can point at `call` or `decision` the way
+ * it does for Jev), and the questions go as they are. Answers come back in
+ * Jev's shape. The key travels in a header, never the URL.
+ */
+async function geminiDecide($: Engine, state: unknown, questions: Record<string, JevQuestion>): Promise<DecideResult> {
+  const key = await secret($, 'HCP_GEMINI_API_KEY')
+  if (key === undefined) throw new Error('no HCP_GEMINI_API_KEY')
+  const model = (await secret($, 'HCP_GEMINI_MODEL')) ?? GEMINI_MODEL
+  const response = await within(
+    $,
+    GEMINI_TIMEOUT_MS,
+    $.http.fetch(GEMINI_ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({ model, input: JSON.stringify(state), questions }),
+    }),
+  )
+  if (!response.ok) throw new Error(`Gemini HTTP ${response.status}`)
+  const { answers, usage } = JSON.parse(response.text) as { answers: Record<string, { noul?: number }>; usage?: { total_input_tokens?: number } }
+
+  return jevAnswersToDecideResult(answers, {
+    usage: { input_tokens: usage?.total_input_tokens ?? 0 },
+    costUsd: u => (u.input_tokens ?? 0) * USD_PER_GEMINI_TOKEN,
+  })
+}
+
 /** Which judge answered a run, and why the ones before it didn't. */
 export type Judged = { by: Judge | 'none' | 'rules'; problems: string[] }
 
@@ -106,7 +143,8 @@ export const reachFrame: Frame = request => {
 }
 
 /**
- * The decide port: the frame's questions, asked of Jev, then haiku. Nothing
+ * The decide port: the frame's questions, asked of the chosen judge (Jev or
+ * Gemini), then haiku. Choosing one never sends anything to the other. Nothing
  * to ask, or nobody answers: no distributions, and the nodes after it say so.
  * It never throws, so a judge outage never fails the run.
  */
@@ -118,10 +156,12 @@ export function decidePort($: Engine, judge: Judge, judged: Judged, frame: Frame
 
       return { distributions: {} }
     }
-    const order: Judge[] = judge === 'jev' ? ['jev', 'haiku'] : judge === 'haiku' ? ['haiku'] : []
+    const order = judge === 'off' ? [] : judge === 'haiku' ? (['haiku'] as const) : ([judge, 'haiku'] as const)
     for (const who of order) {
       try {
-        const result = who === 'jev' ? await jevDecide($, state, questions) : await haikuDecide($, state, questions)
+        // Spelled out: the hooks loader wants `$` handed to a named function, not one looked up.
+        const result =
+          who === 'jev' ? await jevDecide($, state, questions) : who === 'gemini' ? await geminiDecide($, state, questions) : await haikuDecide($, state, questions)
         judged.by = who
 
         return result

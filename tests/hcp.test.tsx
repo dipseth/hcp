@@ -621,6 +621,51 @@ test('an untagged write is judged by Jev, then haiku when Jev fails, and badged 
   expect(String(rows[2]!.problems)).toContain('jev: Jev HTTP 500')
 })
 
+test('"judge": "gemini" asks Gemini\'s Decisions API in place of Jev, then haiku, and never sends anything to Jev', async ($, on) => {
+  engine(on, { ...KEYED, HCP_GEMINI_API_KEY: 'AIza_GEMINI_SECRET', HCP_EXTENSIONS: '~/team.json' })
+  tools(on)
+  const files = ledger(on)
+  files.set('/home/me/team.json', JSON.stringify({ judge: 'gemini' }))
+  let geminiUp = true
+  const sent: { url: string; headers: Record<string, string>; body: Record<string, any> }[] = []
+  on('http.fetch', (_, e) => {
+    sent.push({ url: e.url, headers: { ...(e.init?.headers ?? {}) }, body: JSON.parse(e.init?.body ?? '{}') as Record<string, any> })
+    const noul = (p: number) => ({ type: 'noul', noul: p, confidence: Math.max(p, 1 - p) })
+    const reply = {
+      answers: { notifies: noul(0.9), visible: noul(0.9), remote: noul(0.99) },
+      usage: { total_input_tokens: 400, total_output_tokens: 0, total_tokens: 400 },
+    }
+
+    return { value: geminiUp ? { status: 200, ok: true, headers: {}, text: JSON.stringify(reply) } : { status: 503, ok: false, headers: {}, text: 'down' } }
+  })
+  on('model.complete', () => ({
+    value: { isAnswered: true as const, text: '{"notifies": 0.1, "visible": 0.2, "remote": 0.9}', usage: { input_tokens: 300, output_tokens: 20 } as never },
+  }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const call = { tool: 'mcp__claude_ai_google-workspace__execute', code: 'gmail.send({to: "team@x.com"})' }
+  const run = (input: Record<string, unknown>) => $.tool.call(input as never)
+
+  expect((await run(call)).deny).toMatch(/Card r1 is up/)
+  expect(sent[0]!.url).toBe('https://generativelanguage.googleapis.com/v1beta/decisions') // the Decisions API, not generateContent
+  expect(sent[0]!.headers['x-goog-api-key']).toBe('AIza_GEMINI_SECRET') // in a header, never the URL
+  expect(sent[0]!.body.model).toBe('gemini-decision-1')
+  expect(JSON.parse(sent[0]!.body.input as string)).toEqual({ call: { channel: 'google-workspace execute', audience: [], content: expect.stringContaining('gmail.send') } })
+  expect(sent[0]!.body.questions.notifies).toMatchObject({ type: 'noul', instructions: expect.any(String) })
+
+  geminiUp = false
+  expect((await run({ ...call, code: 'drive.list()' })).deny).toBe(undefined) // haiku: remote, nobody told
+  const rows = [...files.entries()]
+    .filter(([path]) => path.includes('/ledger/'))
+    .flatMap(([, text]) => text.trim().split('\n'))
+    .map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(row => row.type === 'run')
+  expect(rows.map(r => r.judgedBy)).toEqual(['gemini', 'haiku'])
+  expect(rows[0]!.record).toMatchObject({ cost_usd: 400 * 0.1e-6 })
+  expect(String(rows[1]!.problems)).toContain('gemini: Gemini HTTP 503')
+  expect(sent.every(one => one.url.startsWith('https://generativelanguage.googleapis.com/'))).toBe(true) // Jev's key is set, and Jev is never called
+  expect([...files.values()].join('')).not.toContain('GEMINI_SECRET')
+})
+
 test('Send and allow similar opens a grant that lets a like call through and holds a new audience', async ($, on) => {
   const submitted = engine(on, KEYED)
   const ran = tools(on)

@@ -11,6 +11,19 @@
       "sensitive": true,
       "required": false
     },
+    "gemini_api_key": {
+      "type": "string",
+      "title": "Gemini API key",
+      "description": "Optional. Used when hcp.json sets \"judge\": \"gemini\": Google's Decisions API judges in place of Jev, and nothing goes to Jev.",
+      "sensitive": true,
+      "required": false
+    },
+    "gemini_model": {
+      "type": "string",
+      "title": "Gemini model",
+      "description": "Optional. The Decisions API model that judges; the default is gemini-decision-1.",
+      "required": false
+    },
     "langfuse_public_key": {
       "type": "string",
       "title": "Langfuse public key",
