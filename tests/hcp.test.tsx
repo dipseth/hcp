@@ -5,6 +5,7 @@ import { harvestLinks, kindOf, parseTypedLink } from '../hooks/evidence'
 import { callKey, classifyCall, gateOf, parseTags, recordOf, redact } from '../hooks/reach'
 import { DEFAULT_STEERS, needsBuild, notesFor, rankSteers, saidOf, withDefaults } from '../hooks/steers'
 import { ruleFor } from '../hooks/memory'
+import { relabelled } from '../hooks/decide'
 import { SURFACE_SPEC, betaLower, evidenceOf, similarPrecedents, withFloor } from '../hooks/surface'
 import {
   detectService,
@@ -796,8 +797,10 @@ test('past answers on like decisions turn the shadow verdict to tell, and an ove
   const rows = rowsOf(files)
   const shadowRow = rows.find(r => r.type === 'shadow' && r.decisionId === card.id)!
   expect(shadowRow).toMatchObject({ pipeline: 'hcp-surface', verdict: 'tell', judgedBy: 'jev' })
-  const decided = rows.find(r => r.type === 'decision' && (r.decision as { id: string; session: string }).session !== 'old')!.decision
-  expect(decided).toMatchObject({ outcome: 'overrode', picked: 'prod', kind: 'env-choice', repo: 'hcp' })
+  // The decision is ledgered twice: pending when it was made, then with the person's answer.
+  const made = rows.filter(r => r.type === 'decision' && (r.decision as { id: string; session: string }).session !== 'old').map(r => r.decision)
+  expect(made.map(d => (d as { outcome: string }).outcome)).toEqual(['pending', 'overrode'])
+  expect(made[1]).toMatchObject({ outcome: 'overrode', picked: 'prod', kind: 'env-choice', repo: 'hcp' })
   expect(rows.find(r => r.type === 'score' && r.decisionId === card.id)).toMatchObject({ name: 'surfaced_right', value: 0, label: 'overrode' })
 
   const report = (await $.command.run({ command: 'hcp', args: 'shadow', origin: { kind: 'composer' } } as never)).text ?? ''
@@ -1053,6 +1056,42 @@ test('a hard-to-undo ask hides the recommendation until the person picks, and th
   expect(decided).toMatchObject({ outcome: 'took', blind: 'stakes', reversible: false, answeredMs: 12_000 })
   // Hard to undo: the floor keeps the shadow at ask.
   expect(rows.find(r => r.type === 'shadow')).toMatchObject({ verdict: 'ask' })
+})
+
+test('a card that recommends nothing is not an override, the note is kept without its secrets, and an unanswered decision still reaches the ledger', async ($, on) => {
+  const submitted = engine(on, KEYED)
+  const files = ledger(on)
+  jevBy(on, () => 0.5)
+  await $.session.start({ cwd: '/work/hcp', surface: 'desktop', isInteractive: true })
+  const { recommended: _none, ...open } = ENV_ASK
+  const card = { id: idOf(await $.tool.call({ ...open, title: 'What does the display show now?', kind: 'verify-device' } as never)) }
+  await $.tool.call({ tool: 'mcp__hcp__decided', title: 'Which date library?', choice: 'date-fns', kind: 'library' } as never)
+  await settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: `${card.id}-opt-prod` })
+  await submitted.clock.advance(5000)
+  // Enter in the note field sends the card with the note.
+  await ui.input({ key: `${card.id}-note`, text: 'it shows 35, and the key is apikey_SECRET123' })
+  await settle()
+  await ui.unmount()
+
+  const rows = rowsOf(files)
+  const decisions = rows.filter(r => r.type === 'decision').map(r => r.decision as Record<string, unknown>)
+  const answered = decisions.filter(d => d.id === card.id).pop()!
+  expect(answered).toMatchObject({ outcome: 'picked', picked: 'prod', note: 'it shows 35, and the key is [redacted]' })
+  // Nothing of Claude's to keep or override: no pipeline is scored on it.
+  expect(rows.some(r => r.type === 'score' && r.decisionId === card.id)).toBe(false)
+  // The choice Claude made alone was never clicked, and is in the ledger all the same.
+  expect(decisions.filter(d => d.id === 'd1')).toMatchObject([{ source: 'decided', outcome: 'pending', choice: 'date-fns' }])
+
+  const report = (await $.command.run({ command: 'hcp', args: 'shadow', origin: { kind: 'composer' } } as never)).text ?? ''
+  expect(report).toContain('No recommendation: 1 cards were answered with nothing recommended')
+  expect(report).toContain('Unanswered: 1 choices Claude made alone were never marked Fine or Disagree')
+
+  // Ledger rows from before `picked` existed are read the same way; a real override stays one.
+  expect(relabelled({ source: 'ask', outcome: 'overrode' } as never).outcome).toBe('picked')
+  expect(relabelled({ source: 'ask', choice: 'nprod', outcome: 'overrode' } as never).outcome).toBe('overrode')
 })
 
 test('a Fine can turn into a Disagree, Change replaces the choice, and the report counts what escaped', async ($, on) => {

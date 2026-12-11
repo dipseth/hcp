@@ -10,7 +10,7 @@ import type { HcpDecision } from '../types'
 import type { InterruptNote } from './reach'
 import { appendJsonl, appendLedger, decidePort, generatePort, ROUTES, scoresPort, tracerFor } from './ports'
 import type { Frame, Judge, Judged, Route } from './ports'
-import { SURFACE_SPEC, compileSpec, hcpRegistry, surfaceFrame, surfacedRight, withFloor } from './surface'
+import { SURFACE_SPEC, compileSpec, hcpRegistry, isResolved, surfaceFrame, surfacedRight, withFloor } from './surface'
 import { describeRegistry, renderPipelineSvg, runPipeline, submitFeedback } from './vendor/dp.js'
 import type { JevQuestion, Pipeline, PipelinePorts, RunRecord } from './vendor/dp.js'
 
@@ -51,6 +51,10 @@ async function dirOf($: Engine, sub: string) {
   return `${(await $.env.get('HOME')) ?? ''}/.claude/hcp/${sub}`
 }
 
+/** Rows written before `picked` existed called an answer to a card with no recommendation an override. */
+export const relabelled = (d: HcpDecision): HcpDecision =>
+  d.source === 'ask' && d.choice === undefined && d.outcome === 'overrode' ? { ...d, outcome: 'picked' } : d
+
 /** The last 30 days of the ledger's decision rows, and the pipelines Claude saved. */
 export async function loadHistory($: Engine) {
   const byId = new Map<string, HcpDecision>()
@@ -62,7 +66,7 @@ export async function loadHistory($: Engine) {
         if (!line.includes('"type":"decision"')) continue
         try {
           const row = JSON.parse(line) as { decision?: HcpDecision }
-          if (row.decision?.id) byId.set(`${row.decision.session}:${row.decision.id}`, row.decision)
+          if (row.decision?.id) byId.set(`${row.decision.session}:${row.decision.id}`, relabelled(row.decision))
         } catch {
           // A torn line is skipped.
         }
@@ -226,11 +230,14 @@ export function attentionReport(all: readonly HcpDecision[]): string[] {
     const rows = answered.filter(d => d.kind === kind)
     const ms = rows.map(d => d.answeredMs!)
     const fast = ms.filter(m => m < FAST_MS).length
-    const kept = rows.filter(d => d.outcome === 'took' || d.outcome === 'agreed').length
+    // Kept, of the answers where Claude had made a call to keep.
+    const scored = rows.filter(isResolved)
+    const kept = scored.filter(d => d.outcome === 'took' || d.outcome === 'agreed').length
     const escaped = rows.filter(d => d.reversedFrom).length
-    const flag = rows.length >= 5 && fast / rows.length >= 0.8 && kept / rows.length >= 0.9 ? ' ⚠ looks like rubber-stamping' : ''
+    const flag = scored.length >= 5 && fast / rows.length >= 0.8 && kept / scored.length >= 0.9 ? ' ⚠ looks like rubber-stamping' : ''
     lines.push(
-      `- ${kind}: ${rows.length} answered, median ${(median(ms) / 1000).toFixed(1)}s, ${pct(fast, rows.length)} under ${FAST_MS / 1000}s, ${pct(kept, rows.length)} kept Claude's call` +
+      `- ${kind}: ${rows.length} answered, median ${(median(ms) / 1000).toFixed(1)}s, ${pct(fast, rows.length)} under ${FAST_MS / 1000}s, ` +
+        (scored.length > 0 ? `${pct(kept, scored.length)} kept Claude's call` : 'none with a recommendation') +
         (escaped > 0 ? `, ${escaped} Fine later reversed` : '') +
         flag,
     )
@@ -247,6 +254,10 @@ export function attentionReport(all: readonly HcpDecision[]): string[] {
   const escaped = all.filter(d => d.reversedFrom).length
   const fine = all.filter(d => d.outcome === 'agreed' || d.reversedFrom).length
   if (fine > 0) lines.push(`Escaped: ${escaped} of ${fine} Fines were later reversed.`)
+  const unrecommended = all.filter(d => d.outcome === 'picked').length
+  if (unrecommended > 0) lines.push(`No recommendation: ${unrecommended} cards were answered with nothing recommended, so they score no pipeline.`)
+  const unanswered = all.filter(d => d.source === 'decided' && d.outcome === 'pending').length
+  if (unanswered > 0) lines.push(`Unanswered: ${unanswered} choices Claude made alone were never marked Fine or Disagree.`)
 
   return lines
 }
