@@ -32,7 +32,7 @@ import { allowInSettings, answerRows, interruptRows, loadMemory, pressesFor, rea
 import { appendLedger, decidePort, generatePort, initObservability, reachPorts, ROUTES, scoresPort, tracerFor, within } from './ports'
 import { floorOf } from './surface'
 import type { Judged } from './ports'
-import { blankQuotes, callKey, classifyCall, reachPipeline, recordOf, scopeOf } from './reach'
+import { blankQuotes, callKey, classifyCall, reachPipeline, recordOf, redact, scopeOf } from './reach'
 import { DEFAULT_STEERS, STEER_ROUTE, missedQuestions, needsBuild, notesFor, projectOf, saidOf, steerInput, steersPipeline } from './steers'
 import type { InterruptRow, SteerDef, TurnCall } from './steers'
 import { hashToUnit } from './vendor/dp.js'
@@ -213,20 +213,28 @@ async function saveDecisions($: Engine, fn: (list: HcpDecision[]) => HcpDecision
   await update($, decisions, list => (liveDecisions = fn(list).slice(-200)))
 }
 
-/** A new decision: kept, and run past the surface pipelines in the background. */
+/**
+ * A new decision: kept, run past the surface pipelines in the background, and
+ * written to the ledger as pending, so one the person never answers still
+ * leaves a record. Its answer, if one comes, is a later row that supersedes it.
+ */
 async function recordDecision($: Engine, fields: Omit<HcpDecision, 'session' | 'at' | 'outcome' | 'repo'>) {
   const decision: HcpDecision = { ...fields, session: sessionId, at: await $.clock.now(), outcome: 'pending', ...(repo ? { repo } : {}) }
   await saveDecisions($, list => [...list.filter(d => d.id !== decision.id), decision])
   const run = shadow($, decision, judge())
     .then(verdicts => saveDecisions($, list => list.map(d => (d.id === decision.id ? { ...d, shadow: verdicts } : d))))
     .catch(() => undefined)
+    .then(() => {
+      const made = liveDecisions.find(d => d.id === decision.id)
+      if (made?.outcome === 'pending') return appendLedger($, { type: 'decision', decision: made })
+    })
     .finally(() => shadowing.delete(decision.id))
   shadowing.set(decision.id, run)
 
   return decision
 }
 
-type Resolution = Pick<HcpDecision, 'picked' | 'answeredMs' | 'change'>
+type Resolution = Pick<HcpDecision, 'picked' | 'answeredMs' | 'change' | 'note'>
 
 /**
  * The person's answer settles a decision: kept in the ledger as a precedent,
@@ -249,13 +257,24 @@ async function resolveDecision($: Engine, id: string, outcome: HcpDecision['outc
   if (done) await resolved($, done)
 }
 
-/** How an ask card's answer reads as a decision outcome, and how long the person took. */
-async function resolveAsk($: Engine, card: HcpCard) {
+const NOTE_MAX = 600
+
+/**
+ * How an ask card's answer reads as a decision outcome, how long the person
+ * took, and what they typed. A card that recommended nothing can't be kept or
+ * overridden: its answer is `picked`, which no record counts for or against Claude.
+ */
+async function resolveAsk($: Engine, card: HcpCard, note = '') {
   const decision = liveDecisions.find(d => d.id === card.id)
   if (!decision) return
   const labels = card.options.filter(o => card.picked.includes(o.value)).map(o => o.label)
-  const outcome = labels.length === 0 ? 'no-pick' : decision.choice !== undefined && labels.includes(decision.choice) ? 'took' : 'overrode'
-  await resolveDecision($, card.id, outcome, { picked: labels.join(', ') || undefined, answeredMs: (await $.clock.now()) - card.createdAt })
+  const outcome =
+    labels.length === 0 ? 'no-pick' : decision.choice === undefined ? 'picked' : labels.includes(decision.choice) ? 'took' : 'overrode'
+  await resolveDecision($, card.id, outcome, {
+    picked: labels.join(', ') || undefined,
+    answeredMs: (await $.clock.now()) - card.createdAt,
+    note: redact(note.trim()).slice(0, NOTE_MAX) || undefined,
+  })
 }
 
 /** A share of low-stakes ask cards hide the recommendation, so the ledger can measure how much preselection sways picks. */
@@ -550,7 +569,7 @@ async function answerCard($: Engine, id: string, delivery: HcpDelivery, note?: s
   }
   await patchCard($, id, c => ({ ...c, note: withNote.note, status: 'answered', delivery, answer: full, progress: undefined }))
   await refreshStatus($)
-  if (card.kind === 'ask') await resolveAsk($, card)
+  if (card.kind === 'ask') await resolveAsk($, card, withNote.note)
 }
 
 /** The slide notes kept with Enter, overlaid with ones typed and not yet kept. */

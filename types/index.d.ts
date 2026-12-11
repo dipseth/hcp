@@ -218,11 +218,15 @@ export type HcpDecision = {
   session: string
   at: number
   /**
-   * `took`: the person kept Claude's pick; `overrode`: picked another; `no-pick`: answered with a note
-   * only; `agreed` / `disagreed`: on a recorded decision; `dismissed`, `pending`: nothing telling yet.
+   * `took`: the person kept Claude's pick; `overrode`: picked another; `picked`: answered an ask
+   * that recommended nothing, so there was no pick to keep or override; `no-pick`: answered with a
+   * note only; `agreed` / `disagreed`: on a recorded decision; `dismissed`, `pending`: nothing
+   * telling yet.
    */
-  outcome: 'pending' | 'took' | 'overrode' | 'no-pick' | 'dismissed' | 'agreed' | 'disagreed'
+  outcome: 'pending' | 'took' | 'overrode' | 'picked' | 'no-pick' | 'dismissed' | 'agreed' | 'disagreed'
   picked?: string
+  /** What the person typed with their answer, redacted: often where the real correction is. */
+  note?: string
   /** Milliseconds from the card appearing to the person's answer: near-instant answers may be rubber stamps. */
   answeredMs?: number
   /** A Fine later turned into a Disagree: an error the first review let through. */

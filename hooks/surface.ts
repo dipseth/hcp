@@ -12,6 +12,8 @@ import type { CompileResult, Distributions, SpecRegistry } from './vendor/dp.js'
 import type { HcpDecision } from '../types'
 import type { InterruptNote } from './reach'
 
+// An ask that recommended nothing and got a pick (`picked`) is in neither set:
+// there was no call of Claude's to keep or override, so it is no precedent and scores no pipeline.
 /** The outcomes that say the person wanted a say: asking was right. */
 const NEEDED = new Set<HcpDecision['outcome']>(['overrode', 'no-pick', 'disagreed'])
 /** The outcomes that say Claude's choice stood: telling would have done. */
