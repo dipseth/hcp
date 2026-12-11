@@ -27,7 +27,13 @@ export function base64(text: string): string {
   return out
 }
 
-type SecretName = 'HCP_TYPESAFE_API_KEY' | 'HCP_LANGFUSE_PUBLIC_KEY' | 'HCP_LANGFUSE_SECRET_KEY' | 'HCP_LANGFUSE_BASE_URL'
+type SecretName =
+  | 'HCP_TYPESAFE_API_KEY'
+  | 'HCP_GEMINI_API_KEY'
+  | 'HCP_GEMINI_MODEL'
+  | 'HCP_LANGFUSE_PUBLIC_KEY'
+  | 'HCP_LANGFUSE_SECRET_KEY'
+  | 'HCP_LANGFUSE_BASE_URL'
 
 // The plugin's userConfig values, as register(on, options) received them.
 // A synced install asks for them once per host; sensitive ones live in the keychain.
@@ -49,11 +55,15 @@ export async function secret($: Engine, name: SecretName): Promise<string | unde
   const fromEnv =
     name === 'HCP_TYPESAFE_API_KEY'
       ? await $.env.get('HCP_TYPESAFE_API_KEY')
-      : name === 'HCP_LANGFUSE_PUBLIC_KEY'
-        ? await $.env.get('HCP_LANGFUSE_PUBLIC_KEY')
-        : name === 'HCP_LANGFUSE_SECRET_KEY'
-          ? await $.env.get('HCP_LANGFUSE_SECRET_KEY')
-          : await $.env.get('HCP_LANGFUSE_BASE_URL')
+      : name === 'HCP_GEMINI_API_KEY'
+        ? await $.env.get('HCP_GEMINI_API_KEY')
+        : name === 'HCP_GEMINI_MODEL'
+          ? await $.env.get('HCP_GEMINI_MODEL')
+          : name === 'HCP_LANGFUSE_PUBLIC_KEY'
+            ? await $.env.get('HCP_LANGFUSE_PUBLIC_KEY')
+            : name === 'HCP_LANGFUSE_SECRET_KEY'
+              ? await $.env.get('HCP_LANGFUSE_SECRET_KEY')
+              : await $.env.get('HCP_LANGFUSE_BASE_URL')
   if (fromEnv) return fromEnv
   const configured = pluginOptions[optionKey(name)]
   if (typeof configured === 'string' && configured.trim()) return configured.trim()

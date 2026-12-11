@@ -2,6 +2,7 @@
 // which failures are an auth handoff, and when "later" is.
 
 import type { HcpCard, HcpDelivery, HcpMedia, HcpMode, HcpOption } from '../types'
+import { JUDGES } from './ports'
 import type { Judge } from './ports'
 import { parseTags } from './reach'
 import type { ReachTag } from './reach'
@@ -379,8 +380,8 @@ export function parseExtension(json: string): { extension: Partial<Extension>; p
   }
 
   if (raw.judge !== undefined) {
-    if (raw.judge === 'jev' || raw.judge === 'haiku' || raw.judge === 'off') extension.judge = raw.judge
-    else problems.push('judge must be "jev", "haiku" or "off"')
+    if (JUDGES.includes(raw.judge as Judge)) extension.judge = raw.judge as Judge
+    else problems.push('judge must be "jev", "gemini", "haiku" or "off"')
   }
 
   return { extension, problems }

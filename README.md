@@ -89,9 +89,13 @@ How a call is sorted is a [decision pipeline](https://github.com/dipseth/decisio
 
 The Jev key is `HCP_TYPESAFE_API_KEY`. hcp looks for it in the session's environment first, then the plugin's settings (`typesafe_api_key`), then its line in `~/.claude/.env`. It never appears on a card, in a prompt or in the ledger. Token-like strings are redacted before anything goes to Jev, and Jev sees only the channel, the audience and the content.
 
+**Gemini can judge instead.** With `"judge": "gemini"` in `hcp.json` (see Extending it), every question Jev would get, for reach, surface and the pipelines Claude writes, goes to Google's [Decisions API](https://aistudio.google.com/docs/decisions-api) in its place: `POST /v1beta/decisions` with the model `gemini-decision-1`, the state as the shared input and the same yes/no questions, falling back to the session's haiku the same way. Like Jev it returns a calibrated probability per question and generates no text; it bills input tokens only ($0.10 per million, so a judgment costs about $0.00003, roughly twice Jev's). Nothing is sent to Jev while Gemini is the judge, and nothing to Gemini while Jev is. The key is `HCP_GEMINI_API_KEY` (plugin setting `gemini_api_key`), found in the same three places and sent in a header; `HCP_GEMINI_MODEL` (`gemini_model`) names another Decisions model. The ledger's `judgedBy` says who answered each run. The two judges are different models, so thresholds calibrated on one should be re-checked on the other: `node build/calibrate.ts tests/fixtures/reach-calls.json gemini` runs the fixtures through Gemini.
+
 Calibration on `tests/fixtures/reach-calls.json` (jev-1.14.0, 2026-10-26):
 - **Reach:** 10/10 notifying calls held, with 1 false hold in 18 (creating a pull request).
 - **Grants:** none passed that shouldn't have; 1–2 of the 4 that should pass were held at the edges.
+
+The same fixtures through Gemini's Decisions API (`gemini-decision-1`, 2026-12-10) give the same verdicts where it matters: 10/10 notifying calls held, the same 1 false hold in 18, no grant passed that shouldn't have, and 1 of the 4 that should pass held.
 
 The sample is small, so treat the thresholds as a start and re-run `node build/calibrate.ts` as the fixtures grow.
 
@@ -140,7 +144,7 @@ Traces use Langfuse's v4 (observations-first) ingestion: OTLP/HTTP JSON to `/api
 
 ### Keys on every host
 
-The keys can't ship in this public repo, so `plugin.json` declares them as `userConfig`: `typesafe_api_key`, `langfuse_public_key`, `langfuse_secret_key` and `langfuse_base_url`, all optional. Claude Code asks for them once on each host where the plugin is enabled, or you can set them in `/config`. The two secret keys go in the system keychain, and the other two in `settings.json` under `pluginConfigs.hcp.options`. For a cloud session on claude.ai/code, set the `HCP_*` variables in that environment's settings instead. An environment variable wins over the plugin's settings for the same key.
+The keys can't ship in this public repo, so `plugin.json` declares them as `userConfig`: `typesafe_api_key`, `gemini_api_key`, `gemini_model`, `langfuse_public_key`, `langfuse_secret_key` and `langfuse_base_url`, all optional. Claude Code asks for them once on each host where the plugin is enabled, or you can set them in `/config`. The three secret keys go in the system keychain, and the others in `settings.json` under `pluginConfigs.hcp.options`. For a cloud session on claude.ai/code, set the `HCP_*` variables in that environment's settings instead. An environment variable wins over the plugin's settings for the same key.
 
 ## Extending it for your environment
 
@@ -172,7 +176,7 @@ The base knows one watched login (gcloud/bq) and generic wording. An environment
 - **tools**: per tool (`ask`, `handoff`, `share`), text appended to its description and replacement descriptions for its properties.
 - **labels**: `copyRich`, the share card's formatted-copy button.
 - **reach**: a tool name (`*` matches anything) or `bash:<regex>` against a Bash command, and the level hcp gives it: `local`, `own`, `shared` or `notifies`. A tag beats the built-in rules and the judge; a later file's tags win.
-- **judge**: who estimates what rules and tags can't place: `jev` (the default, falling back to haiku), `haiku`, or `off` (rules and tags alone; unknown calls are badged).
+- **judge**: who estimates what rules and tags can't place: `jev` (the default) or `gemini`, each falling back to haiku; `haiku` alone; or `off` (rules and tags alone; unknown calls are badged).
 
 A malformed file, or a named one that can't be read, is reported in a toast and skipped.
 
