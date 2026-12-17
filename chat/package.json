@@ -1,0 +1,22 @@
+{
+  "name": "hcp-chat",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "hcp's cards as an MCP App, for Claude chat and Cowork on desktop, web and phone",
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "node build.mjs && node dev.mjs",
+    "test": "node build.mjs && node test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.1.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.3",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.0"
+  },
+  "engines": { "node": ">=22" }
+}

@@ -93,6 +93,9 @@ const SECRET = /(sk-ant-[\w-]+|apikey_[\w-]+|gh[pousr]_\w+|github_pat_\w+|xox[ab
 /** Token-like strings taken out, so neither Jev nor a card ever carries a credential. */
 export const redact = (text: string) => text.replace(SECRET, '[redacted]')
 
+/** Where a call's content is cut before a card shows it. */
+export const CONTENT_CLIP = 1500
+
 const clipTo = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1)}…`)
 
 // A heredoc's body is text, not commands: `git commit -F - <<EOF` with "mail" in it is not mail.
@@ -156,7 +159,7 @@ export function classifyCall(tool: string, input: Record<string, unknown>, tags:
       tool,
       channel: rule ? channelOf(command, rule.re) : 'Bash',
       audience: bashAudience(command),
-      content: clipTo(redact(command), 1500),
+      content: clipTo(redact(command), CONTENT_CLIP),
     }
     if (tag) return { ...base, level: tag.level, source: 'tag', why: `hcp.json: ${tag.key}` }
     if (!rule) return { ...base, level: 'local', source: 'rule', why: 'a local command' }
@@ -171,7 +174,7 @@ export function classifyCall(tool: string, input: Record<string, unknown>, tags:
       CONTENT_KEYS.flatMap(k => flat(input[k])).join('\n') ||
         (isMcp ? stableStringify(Object.fromEntries(Object.entries(input).filter(([k]) => k !== 'tool' && k !== 'tool_use_id'))) : ''),
     ),
-    1500,
+    CONTENT_CLIP,
   )
   const audience = [...new Set([...AUDIENCE_KEYS.flatMap(k => flat(input[k])), ...mentions(content)])].slice(0, 12)
   const base = { tool, channel: isMcp ? `${server} ${name}` : tool, audience, content }
