@@ -5,6 +5,7 @@ import { harvestLinks, kindOf, parseTypedLink } from '../hooks/evidence'
 import { callKey, classifyCall, gateOf, parseTags, recordOf, redact } from '../hooks/reach'
 import { DEFAULT_STEERS, needsBuild, notesFor, rankSteers, saidOf, withDefaults } from '../hooks/steers'
 import { ruleFor } from '../hooks/memory'
+import { askPages, reachPage, readReply } from '../hooks/phone'
 import { relabelled } from '../hooks/decide'
 import { SURFACE_SPEC, betaLower, evidenceOf, similarPrecedents, withFloor } from '../hooks/surface'
 import {
@@ -1565,4 +1566,153 @@ test('a pasted picture gets a Full size button that opens it in VS Code', async 
   await settle()
   expect(ran.some(argv => argv[0] === 'code' && argv[2] === '/Users/me/shot one.png')).toBe(true)
   await ui.unmount()
+})
+
+type Asked = { question: string; header: string; options: { label: string; description: string }[]; multiSelect: boolean }
+
+/** Stands in for Claude Code's question dialog: answers each question from `reply`, and keeps what was asked. Other calls run. */
+function dialog(on: On, reply: (q: Asked) => string | undefined) {
+  const asked: Asked[] = []
+  const ran: string[] = []
+  on('tool.call', (_, e) => {
+    if (e.tool !== 'AskUserQuestion') {
+      ran.push(e.tool === 'Bash' ? String((e as unknown as { command: string }).command) : e.tool)
+
+      return { result: 'ran', text: 'ran' }
+    }
+    const q = (e as unknown as { questions: Asked[] }).questions[0]!
+    asked.push(q)
+    const said = reply(q)
+    if (said === undefined) return { deny: 'The user dismissed the question.' }
+
+    return { result: { questions: [q], answers: { [q.question]: said } }, text: '' } as never
+  })
+
+  return { asked, ran }
+}
+
+const phone = ($: { command: { run: (e: never) => Promise<{ text?: string }> } }) =>
+  $.command.run({ command: 'hcp', args: 'phone on', origin: { kind: 'composer' } } as never)
+
+const ENVS = {
+  tool: 'mcp__hcp__ask',
+  title: 'Which environment?',
+  detail: 'The job writes to it.',
+  options: [
+    { value: 'nprod', label: 'nprod' },
+    { value: 'prod', label: 'prod', hint: 'Reads production' },
+  ],
+  recommended: ['nprod'],
+  kind: 'env-choice',
+} as const
+
+test('with the phone switch on, an ask opens the question dialog and its result carries the answer', async ($, on) => {
+  const submitted = engine(on, KEYED)
+  const { asked } = dialog(on, () => 'prod')
+  jev(on, {})
+  const files = ledger(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  // Off: no dialog, as before.
+  expect(String((await $.tool.call(ENVS)).result)).toMatch(/Posted as card c1/)
+  expect(asked.length).toBe(0)
+
+  expect((await phone($ as never)).text).toMatch(/HCP phone is on/)
+  expect((await $.tool.call(ENVS)).result).toBe('[HCP c2] Which environment? → prod.')
+  expect(asked[0]!.question).toBe('Which environment?\n\nThe job writes to it.\n\n• prod: Reads production')
+  expect(asked[0]!.options.map(o => o.label)).toEqual(['nprod (Recommended)', 'prod'])
+  // The result is the answer: nothing is submitted on top of it.
+  expect(submitted.some(t => t.includes('[HCP c2]'))).toBe(false)
+  await settle()
+  const row = rowsOf(files).map(r => r.decision as Record<string, unknown> | undefined).filter(d => d?.id === 'c2').pop()
+  expect(row).toMatchObject({ outcome: 'overrode', picked: 'prod', via: 'dialog' })
+})
+
+test('a question nobody answered is not an answer: the card waits, and a held call stays held', async ($, on) => {
+  const submitted = engine(on, KEYED)
+  let reply: string | undefined = ''
+  const { ran } = dialog(on, () => reply)
+  jev(on, {})
+  ledger(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await phone($ as never)
+
+  expect(String((await $.tool.call(ENVS)).result)).toMatch(/^Card c1 was shown in the question dialog, and the person closed it without answering/)
+  // Closed with nothing chosen, then dismissed: neither is the person's word.
+  expect((await $.tool.call({ tool: 'Bash', command: COMMENT })).deny).toMatch(/Card r2 is up/)
+  reply = undefined
+  expect((await $.tool.call({ tool: 'Bash', command: COMMENT })).deny).toMatch(/Card r3 is up/)
+  expect(ran).toEqual([])
+
+  // The card takes the answer as usual.
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'c1-send' })
+  expect(submitted[submitted.length - 1]).toBe('[HCP c1] Which environment? → nprod.')
+  await ui.unmount()
+})
+
+test('Send in the dialog lets that one call through, and typed words become a change', async ($, on) => {
+  engine(on, KEYED)
+  let reply = 'Send'
+  const { asked, ran } = dialog(on, () => reply)
+  jev(on, {})
+  ledger(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await phone($ as never)
+
+  expect((await $.tool.call({ tool: 'Bash', command: COMMENT })).deny).toMatch(/who answered: \[HCP r1\] Send it: make the held gh issue comment call again, unchanged\./)
+  expect(asked[0]!.question).toContain("This notifies dipseth/hcp#12 and can't be unsent.")
+  expect(asked[0]!.question).toContain('Fixed in e53aa48, thanks @alice')
+  expect(ran).toEqual([])
+  expect((await $.tool.call({ tool: 'Bash', command: COMMENT })).deny).toBe(undefined)
+  expect(ran).toEqual([COMMENT])
+
+  // Once only: the next like call asks again.
+  reply = 'drop the thanks'
+  expect((await $.tool.call({ tool: 'Bash', command: COMMENT })).deny).toMatch(/Don't send the gh issue comment call as it is\. Change it: Note: "drop the thanks"/)
+  expect(ran).toEqual([COMMENT])
+})
+
+test('on the phone a handoff takes Done, Later and Can\'t, and a share asks for the text in the reply', async ($, on) => {
+  engine(on)
+  let reply = 'Done'
+  const { asked } = dialog(on, () => reply)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await phone($ as never)
+  const handoff = { tool: 'mcp__hcp__handoff', title: 'Turn on the VPN', fix: 'vpn up' } as const
+
+  expect((await $.tool.call(handoff)).result).toBe('[HCP h1] Done: Turn on the VPN. Retry what was blocked.')
+  expect(asked[0]!.question).toMatch(/^Turn on the VPN\n\nCommand: vpn up\n\nLater reminds you/)
+  reply = 'Later'
+  expect(String((await $.tool.call(handoff)).result)).toMatch(/^\[HCP h2 · NNTR\] Will do "Turn on the VPN" around/)
+  reply = "Can't"
+  expect(String((await $.tool.call(handoff)).result)).toMatch(/^\[HCP h3 · NNTR\] Can't do "Turn on the VPN"/)
+  expect(String((await $.tool.call({ tool: 'mcp__hcp__share', title: 'Update', text: 'Shipped' })).result)).toMatch(/one code block they can copy/)
+  expect(asked.length).toBe(3)
+})
+
+test('more than four options page through the dialog, and comma-joined picks read back whole', () => {
+  const options = Array.from({ length: 8 }, (_, at) => ({ value: `v${at}`, label: at === 1 ? 'Red, then blue' : `L${at}` }))
+  const card = { id: 'c1', kind: 'ask' as const, title: 'Which?', options, isMulti: false, picked: ['v0'], note: '', status: 'open' as const, createdAt: 0 }
+  const labels = (c: Parameters<typeof askPages>[0]) => askPages(c).map(p => p.labels)
+  expect(labels(card)).toEqual([
+    ['L0 (Recommended)', 'Red, then blue', 'L2', 'More options…'],
+    ['L3', 'L4', 'L5', 'More options…'],
+    ['L6', 'L7'],
+  ])
+  for (let n = 2; n <= 8; n++)
+    for (const isMulti of [true, false])
+      for (const p of labels({ ...card, isMulti, options: options.slice(0, n) })) expect(p.length >= 2 && p.length <= 4).toBe(true)
+  // A hidden recommendation stays hidden.
+  expect(labels({ ...card, picked: [], blind: 'stakes', recommended: ['v0'] })[0]![0]).toBe('L0')
+
+  const multi = askPages({ ...card, isMulti: true, options: options.slice(0, 4), picked: [] })[0]!
+  const said = (answer: string) => readReply(answer, multi)
+  expect(said('L0, Red, then blue')).toEqual({ labels: ['L0', 'Red, then blue'], typed: '' })
+  expect(said('L2, and tell me why')).toEqual({ labels: ['L2'], typed: 'and tell me why' })
+  expect(said('')).toBe(undefined)
+
+  const reach = { tool: 'Bash', channel: 'gh issue comment', audience: [], level: 'notifies' as const, why: '', callKey: 'k' }
+  expect(reachPage({ ...card, kind: 'reach', reach: { ...reach, content: 'x'.repeat(1499) } })).toBeDefined()
+  expect(reachPage({ ...card, kind: 'reach', reach: { ...reach, content: 'x'.repeat(1500) } })).toBe(undefined)
 })

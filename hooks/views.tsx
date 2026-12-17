@@ -27,6 +27,7 @@ export type Actions = {
   authorizeMcp: () => void
   setMode: (mode: HcpMode) => void
   toggleConcise: () => void
+  togglePhone: () => void
   steer: (steer: SteerDef) => void
   /** A standing call should have been held: like calls get a card again. */
   holdAgain: (toolUseId: string) => void
@@ -76,6 +77,8 @@ export type Snapshot = {
   queue: HcpScheduled[]
   mode: HcpMode
   isConcise: boolean
+  /** The phone switch. */
+  isPhone: boolean
   quickSent: number
   laterLabel: string
   /** MCP servers the engine says need authorizing. */
@@ -479,6 +482,30 @@ function queuedRow(els: ElementTable, card: HcpCard) {
   )
 }
 
+/**
+ * The phone switch is asking this one in the question dialog: no buttons here, so
+ * there is one place to answer. What the dialog can't hold (pictures, all of a long draft) stays in view.
+ */
+function dialogRow(els: ElementTable, card: HcpCard, ctx: CardContext) {
+  const { Box, Text, Markdown } = els
+  const color = THEME[card.kind]
+
+  return (
+    <Box key={`card-${card.id}`} flexDirection="column" borderStyle="round" borderColor={color} paddingX={1}>
+      <Text>
+        {badge(els, card.id, color)} <Text weight="bold">{card.title}</Text>
+      </Text>
+      {card.draft && <Markdown text={card.draft} />}
+      {(card.media ?? []).map((m, at) => (
+        <Box key={`${card.id}-dialog-${at}`} flexDirection="column">
+          {picture(els, m, ctx, true)}
+        </Box>
+      ))}
+      <Text color={color}>📱 Answer in the question dialog, here or on your phone. Dismiss it to answer on this card.</Text>
+    </Box>
+  )
+}
+
 const LEVEL_LABEL = { local: 'local', own: 'your account', shared: 'others can see', notifies: 'notifies people' } as const
 
 const minutesLeft = (until: number, now: number) => {
@@ -589,6 +616,7 @@ function reachCard(els: ElementTable, card: HcpCard, act: Actions, ctx: CardCont
 export function cardView(els: ElementTable, card: HcpCard, act: Actions, ctx: CardContext) {
   if (card.status === 'queued') return queuedRow(els, card)
   if (card.status !== 'open') return answeredRow(els, card)
+  if (card.isInDialog) return dialogRow(els, card, ctx)
   if (card.kind === 'reach') return reachCard(els, card, act, ctx)
 
   const { Box, Text, Button, Markdown } = els
@@ -772,6 +800,14 @@ export function inbox(els: ElementTable, s: Snapshot, act: Actions) {
             onPress={act.toggleConcise}
           >
             {big(els, s.isConcise ? '● Concise ON' : '○ Concise off', s.isConcise ? THEME.on : undefined)}
+          </Button>
+          <Button
+            key="phone"
+            label={s.isPhone ? 'Phone ON' : 'Phone off'}
+            variant={s.isPhone ? 'primary' : 'secondary'}
+            onPress={act.togglePhone}
+          >
+            {big(els, s.isPhone ? '● 📱 Phone ON' : '○ 📱 Phone off', s.isPhone ? THEME.on : undefined)}
           </Button>
         </Box>
         {s.layout.modeBlurb && (

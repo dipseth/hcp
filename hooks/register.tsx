@@ -77,6 +77,8 @@ import {
   withTweak,
 } from './model'
 import type { Extension, ReachChoice, When } from './model'
+import { HANDOFF_CHOICES, askPages, closedText, handoffPage, phoneShareText, reachChoice, reachPage, readReply } from './phone'
+import type { DialogPage, DialogReply } from './phone'
 import { cardView, inbox, reachBadge } from './views'
 import type { Actions, Snapshot } from './views'
 
@@ -89,6 +91,7 @@ const cards = atom({ plugin: 'hcp', key: 'cards' } as const, [] as HcpCard[])
 const queue = atom({ plugin: 'hcp', key: 'queue' } as const, [] as HcpScheduled[])
 const mode = atom({ plugin: 'hcp', key: 'mode' } as const, 'pairing' as HcpMode)
 const isConcise = atom({ plugin: 'hcp', key: 'isConcise' } as const, false)
+const isPhone = atom({ plugin: 'hcp', key: 'isPhone' } as const, false)
 const seq = atom({ plugin: 'hcp', key: 'seq' } as const, 0)
 const quickSent = atom({ plugin: 'hcp', key: 'quickSent' } as const, 0)
 const active = atom({ plugin: 'hcp', key: 'active' } as const, '')
@@ -234,7 +237,7 @@ async function recordDecision($: Engine, fields: Omit<HcpDecision, 'session' | '
   return decision
 }
 
-type Resolution = Pick<HcpDecision, 'picked' | 'answeredMs' | 'change' | 'note'>
+type Resolution = Pick<HcpDecision, 'picked' | 'answeredMs' | 'change' | 'note' | 'via'>
 
 /**
  * The person's answer settles a decision: kept in the ledger as a precedent,
@@ -264,7 +267,7 @@ const NOTE_MAX = 600
  * took, and what they typed. A card that recommended nothing can't be kept or
  * overridden: its answer is `picked`, which no record counts for or against Claude.
  */
-async function resolveAsk($: Engine, card: HcpCard, note = '') {
+async function resolveAsk($: Engine, card: HcpCard, note = '', via?: 'dialog') {
   const decision = liveDecisions.find(d => d.id === card.id)
   if (!decision) return
   const labels = card.options.filter(o => card.picked.includes(o.value)).map(o => o.label)
@@ -274,6 +277,7 @@ async function resolveAsk($: Engine, card: HcpCard, note = '') {
     picked: labels.join(', ') || undefined,
     answeredMs: (await $.clock.now()) - card.createdAt,
     note: redact(note.trim()).slice(0, NOTE_MAX) || undefined,
+    via,
   })
 }
 
@@ -351,7 +355,7 @@ async function findCard($: Engine, id: string) {
 async function refreshStatus($: Engine) {
   const waiting = (await read($, cards)).filter(c => c.status === 'open').length
   const current = await read($, mode)
-  const parts = [waiting > 0 ? `${waiting} waiting on you` : '', current === 'pairing' ? '' : current]
+  const parts = [waiting > 0 ? `${waiting} waiting on you` : '', current === 'pairing' ? '' : current, (await read($, isPhone)) ? '📱 phone' : '']
   const text = parts.filter(Boolean).join(' · ')
   $.ui.status(text ? `HCP · ${text}` : undefined)
 }
@@ -570,6 +574,115 @@ async function answerCard($: Engine, id: string, delivery: HcpDelivery, note?: s
   await patchCard($, id, c => ({ ...c, note: withNote.note, status: 'answered', delivery, answer: full, progress: undefined }))
   await refreshStatus($)
   if (card.kind === 'ask') await resolveAsk($, card, withNote.note)
+}
+
+// One question at a time: two asks in a turn would otherwise open two dialogs at once.
+let lastDialog: Promise<unknown> = Promise.resolve()
+
+/** One question dialog: the person's reply, or undefined when nobody answered it. */
+async function askDialog($: Engine, page: DialogPage): Promise<DialogReply | undefined> {
+  try {
+    const options = { options: page.labels, header: page.header, ...(page.isMulti ? { multiSelect: true as const } : {}) }
+
+    return readReply(await $.ui.ask(page.question, options), page)
+  } catch {
+    // Dismissed, the turn stopped, or no one to ask (a -p run).
+    return undefined
+  }
+}
+
+/**
+ * The phone switch: asks an open card in Claude Code's question dialog, which
+ * Remote Control forwards to the phone, and answers what Claude should read.
+ * Undefined when the switch is off or nobody answered: the card then waits as usual.
+ */
+async function inDialog($: Engine, id: string, ask: (card: HcpCard) => Promise<string | undefined>): Promise<string | undefined> {
+  if (!(await read($, isPhone))) return undefined
+  const run = lastDialog.then(async () => {
+    const card = await findCard($, id)
+    if (card?.status !== 'open') return undefined
+    await patchCard($, id, c => ({ ...c, isInDialog: true }))
+    try {
+      return await ask(card)
+    } finally {
+      await patchCard($, id, c => ({ ...c, isInDialog: undefined }))
+    }
+  })
+  lastDialog = run.catch(() => undefined)
+
+  return run
+}
+
+/** What Claude reads for a card still waiting: posted, or shown in the dialog and closed. */
+const unansweredText = async ($: Engine, card: HcpCard) => ((await read($, isPhone)) ? closedText(card) : postedText(card))
+
+/** A card answered in the dialog: the tool's result carries the answer, so nothing is submitted. */
+async function settle($: Engine, card: HcpCard, text: string, delivery: 'now' | 'nntr' = 'now') {
+  await patchCard($, card.id, c => ({ ...c, picked: card.picked, note: card.note, status: 'answered', delivery, answer: text, progress: undefined }))
+  await refreshStatus($)
+}
+
+async function askInDialog($: Engine, card: HcpCard): Promise<string | undefined> {
+  const picked: string[] = []
+  const typed: string[] = []
+  for (const page of askPages(card)) {
+    const reply = await askDialog($, page)
+    if (reply === undefined) return undefined
+    picked.push(...reply.labels.flatMap(l => page.values.get(l) ?? []))
+    if (reply.typed) typed.push(reply.typed)
+    if (!card.isMulti && (picked.length > 0 || typed.length > 0)) break
+  }
+  // Every page answered and nothing on it wanted is an answer too.
+  if (picked.length === 0 && typed.length === 0) typed.push('None of these.')
+  const answered = { ...card, picked, note: typed.join(' ') }
+  const text = answerText(answered, 'now')
+  if (text === undefined) return undefined
+  await settle($, answered, text)
+  await resolveAsk($, answered, answered.note, 'dialog')
+
+  return text
+}
+
+async function handoffInDialog($: Engine, card: HcpCard): Promise<string | undefined> {
+  const when = await later($)
+  const reply = await askDialog($, handoffPage(card, when.label))
+  if (reply === undefined) return undefined
+  const said = { ...card, note: reply.typed }
+  if (reply.labels[0] === HANDOFF_CHOICES.later) {
+    // As on the card: it stays open, with a reminder.
+    await schedule($, { kind: 'remind', text: `Reminder: ${card.title}`, dueAt: when.dueAt, cardId: card.id })
+    await patchCard($, card.id, c => ({ ...c, progress: `Snoozed until ${when.label}` }))
+
+    return deferText(said, when.label)
+  }
+  if (reply.labels[0] === HANDOFF_CHOICES.cant) {
+    const text = cantText(said)
+    await settle($, said, text, 'nntr')
+
+    return text
+  }
+  // Words instead of a choice say where it stands, not that it's done.
+  if (reply.labels.length === 0) return `[HCP ${card.id}] About "${card.title}", the person says: "${reply.typed}". The card stays open.`
+  const text = answerText(said, 'now')
+  if (text !== undefined) await settle($, said, text)
+
+  return text
+}
+
+async function reachInDialog($: Engine, card: HcpCard): Promise<string | undefined> {
+  const page = reachPage(card)
+  const reply = page && (await askDialog($, page))
+  if (!reply) return undefined
+  const { choice, note } = reachChoice(reply)
+
+  return answerReach($, card.id, choice, note, true)
+}
+
+async function setPhone($: Engine, isOn: boolean) {
+  if ((await read($, isPhone)) === isOn) return
+  await update($, isPhone, () => isOn)
+  await deliver($, `[HCP phone] ${isOn ? 'on' : 'off'}`, 'nntr')
+  await refreshStatus($)
 }
 
 /** The slide notes kept with Enter, overlaid with ones typed and not yet kept. */
@@ -856,11 +969,18 @@ async function guard($: Engine, e: { tool: string; tool_use_id: string; agentId?
   $.ui.toast(`Held for you: ${facts.channel}. Card ${card.id} has the exact content.`, { timeoutMs: 8000 })
   void $.ui.notify(`Claude wants to send: ${facts.channel}`, { title: 'Approve on the HCP card' })
 
+  const said = await inDialog($, card.id, c => reachInDialog($, c))
+  if (said !== undefined) return { deny: `[hcp] Held, then shown to the person, who answered: ${said}` }
+
   return { deny: heldText(card, await read($, mode)) }
 }
 
-/** Send, allow similar, change, save as draft, or not now: the person's answer to a held call. */
-async function answerReach($: Engine, id: string, pressed: ReachChoice, typed?: string) {
+/**
+ * Send, allow similar, change, save as draft, or not now: the person's answer to a held call.
+ * From the question dialog (`isDialog`) the text goes back as the call's result instead of as a
+ * message, and one Send is enough: the dialog names who gets it before there is anything to press.
+ */
+async function answerReach($: Engine, id: string, pressed: ReachChoice, typed?: string, isDialog = false): Promise<string | undefined> {
   let choice = pressed
   if (busy.has(id)) return
   busy.add(id)
@@ -878,7 +998,7 @@ async function answerReach($: Engine, id: string, pressed: ReachChoice, typed?: 
     const hours = GRANT_HOURS[choice]
     // A call that notifies people can't be unsent: the first press shows who gets it, the second sends.
     // Not when the person has sent like calls here before and kept none back: that friction taught nothing.
-    if ((choice === 'send' || choice === 'edit' || choice === 'always' || hours !== undefined) && r.level === 'notifies' && !r.isFamiliar) {
+    if ((choice === 'send' || choice === 'edit' || choice === 'always' || hours !== undefined) && r.level === 'notifies' && !r.isFamiliar && !isDialog) {
       if (card.armedAt === undefined || at - card.armedAt > ARM_MS) {
         const who = r.audience.length > 0 ? clip(r.audience.join(', '), 80) : 'its audience'
         await patchCard($, id, c => ({ ...c, armedAt: at, progress: `This notifies ${who} and can't be unsent. Press again to send.` }))
@@ -934,6 +1054,11 @@ async function answerReach($: Engine, id: string, pressed: ReachChoice, typed?: 
     drafts.delete(id)
     drafts.delete(`${id}:edit`)
     const delivery = choice === 'not-now' ? 'nntr' : 'now'
+    if (isDialog) {
+      await settle($, { ...card, note }, text, delivery)
+
+      return text
+    }
     if (delivery === 'now') {
       const wasQueued = isTurnRunning
       await patchCard($, id, c => ({ ...c, note, status: 'queued', delivery, answer: text, progress: undefined }))
@@ -1180,6 +1305,7 @@ function actionsFor($: Engine): Actions {
         await update($, isConcise, value => (isOn = !value))
         await deliver($, `[HCP concise] ${isOn ? 'on' : 'off'}`, 'nntr')
       })(),
+    togglePhone: () => void read($, isPhone).then(isOn => setPhone($, !isOn)),
     steer: steer => void pressSteer($, steer),
     holdAgain: toolUseId => void holdAgain($, toolUseId),
     quick: kind =>
@@ -1356,6 +1482,7 @@ async function snapshot($: Engine, surface: RenderSurface): Promise<Snapshot> {
     queue: await read($, queue),
     mode: await read($, mode),
     isConcise: await read($, isConcise),
+    isPhone: await read($, isPhone),
     quickSent: await read($, quickSent),
     laterLabel: smartLater(at, offset).label,
     needsAuth: await readNeedsAuth($),
@@ -1526,7 +1653,7 @@ export const register: Register = (on, options) => {
       $.command.register({
         name: 'hcp',
         description: 'Open the HCP pane: cards waiting on you, quick replies, steers, mode',
-        argumentHint: '[pairing|heads-down|away|clear|shadow]',
+        argumentHint: '[pairing|heads-down|away|phone|clear|shadow]',
       }),
       $.command.register({
         name: 'nntr',
@@ -1541,6 +1668,8 @@ export const register: Register = (on, options) => {
       }),
     ])
 
+    // A dialog that was up when the module last stopped is gone: its card takes answers again.
+    if ((await read($, cards)).some(c => c.isInDialog)) await update($, cards, list => list.map(c => (c.isInDialog ? { ...c, isInDialog: undefined } : c)))
     for (const card of await read($, cards)) {
       if (card.kind === 'handoff' && card.toolUseId) handoffCalls.add(card.toolUseId)
       if (card.kind === 'reach' && card.toolUseId) heldCalls.add(card.toolUseId)
@@ -1680,7 +1809,7 @@ export const register: Register = (on, options) => {
       ...(blind ? { blind } : {}),
     })
 
-    return { result: postedText(card) + pictures.note }
+    return { result: ((await inDialog($, card.id, c => askInDialog($, c))) ?? (await unansweredText($, card))) + pictures.note }
   }).catch(() => ({ deny: 'hcp could not post the card; ask in prose this time.' }))
 
   on('tool.call', { tool: /^mcp__hcp__decided$/ }, async ($, e) => {
@@ -1728,7 +1857,7 @@ export const register: Register = (on, options) => {
     await keepCardLinks($, card)
     void $.ui.notify(card.title, { title: 'Claude needs you' })
 
-    return { result: postedText(card) + pictures.note }
+    return { result: ((await inDialog($, card.id, c => handoffInDialog($, c))) ?? (await unansweredText($, card))) + pictures.note }
   }).catch(() => ({ deny: 'hcp could not post the card; ask in prose this time.' }))
 
   on('tool.call', { tool: 'mcp__hcp__share' }, async ($, e) => {
@@ -1750,7 +1879,7 @@ export const register: Register = (on, options) => {
     })
     await keepCardLinks($, card, input.text)
 
-    return { result: postedText(card) + pictures.note }
+    return { result: ((await read($, isPhone)) ? phoneShareText(card) : postedText(card)) + pictures.note }
   }).catch(() => ({ deny: 'hcp could not post the card; print the text this time.' }))
 
   // Pictures pasted into the prompt box also show in the pane. The prompt passes on unchanged
@@ -1812,6 +1941,16 @@ export const register: Register = (on, options) => {
       actionsFor($).setMode(arg as HcpMode)
 
       return { text: `HCP mode: ${arg}.` }
+    }
+    if (arg === 'phone' || arg === 'phone on' || arg === 'phone off') {
+      const isOn = arg === 'phone' ? !(await read($, isPhone)) : arg === 'phone on'
+      await setPhone($, isOn)
+
+      return {
+        text: isOn
+          ? "HCP phone is on: questions, handoffs and held calls also open Claude Code's question dialog, which reaches your phone. /hcp phone turns it off."
+          : 'HCP phone is off: cards only.',
+      }
     }
     if (arg === 'shadow') return { text: shadowReport(liveDecisions) }
     if (arg === 'clear') {

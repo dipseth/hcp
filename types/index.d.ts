@@ -112,6 +112,8 @@ export type HcpCard = {
   /** Handoff: the command the person runs to clear it. */
   fix?: string
   note: string
+  /** Being asked in Claude Code's question dialog (the phone switch): the card's own buttons wait. */
+  isInDialog?: boolean
   /** A transient line under the card: verifying, still failing, running login. */
   progress?: string
   /** `queued`: the answer is handed to the engine and waits behind Claude's running turn. */
@@ -229,6 +231,8 @@ export type HcpDecision = {
   note?: string
   /** Milliseconds from the card appearing to the person's answer: near-instant answers may be rubber stamps. */
   answeredMs?: number
+  /** Answered in the question dialog (the phone switch), not on the card. */
+  via?: 'dialog'
   /** A Fine later turned into a Disagree: an error the first review let through. */
   reversedFrom?: 'agreed'
   /** The person's replacement for Claude's choice, from Change on a decided card. */
@@ -289,6 +293,8 @@ declare module 'claude-code' {
       queue: HcpScheduled[]
       mode: HcpMode
       isConcise: boolean
+      /** The phone switch: cards that need an answer are asked in Claude Code's question dialog too. */
+      isPhone: boolean
       seq: number
       /** Bumped after each quick message, so its field draws empty again. */
       quickSent: number

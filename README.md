@@ -23,6 +23,7 @@ Any card can carry **`links`**: the PR, issue, CI run, deploy, doc or thread the
   - **Heads-down**: batch questions into one card, keep updates to a line, decide reversible things without asking.
   - **Away**: don't wait on you. Take safe, reversible defaults, leave questions as cards, and make no outward-facing writes (issues, PRs, Slack, deploys) until you're back.
 - **Concise** toggle.
+- **📱 Phone** switch, for when you're away from the screen that draws the cards (see On your phone).
 - **Steers** sent mid-run, learned per project from the times you stopped or redirected Claude there (see Interrupts and steers). A project without enough history gets the defaults: Don't code yet, Check with me first, Narrow scope, Wrap up.
 - **Quick replies:** Yes, No, Yes · NNTR, No · NNTR, 👀 Seen.
 - **Message field** with Send / NNTR / Later.
@@ -38,11 +39,23 @@ Any card can carry **`links`**: the PR, issue, CI run, deploy, doc or thread the
 
 **Commands:**
 
+- `/hcp phone [on|off]`: the phone switch.
 - `/hcp [pairing|heads-down|away|clear]`: open the pane. Where no pane is placed, the inbox draws inline.
 - `/nntr <note>`: tell Claude something without a reply.
 - `/later [30m|2h|9am|14:30|tomorrow] <message>`: schedule a message.
 
 Scheduled messages live as long as the session: closing it drops them.
+
+## On your phone
+
+Over [Remote Control](https://code.claude.com/docs/en/remote-control), hcp runs in the session on your machine, but the docs say what a mod draws shows only in the terminal there. Claude Code's own question dialog does reach the phone, and waits until you answer. With **📱 Phone** on (the pane's button, or `/hcp phone`), hcp asks there:
+
+- **ask**: the title, detail, draft (up to 2,000 characters), links and option hints are the question; the options are its answers. More than four page through **More options…**. Words you type instead go back as your note.
+- **handoff**: Done, Later or Can't.
+- **Held calls**: who gets it and the whole content, then Not now, Send or Save as draft. One Send is enough here, since the dialog names the audience before there is anything to press. A call whose content was cut at 1,500 characters isn't offered: it waits for the card.
+- **share**: no dialog; Claude also prints the text in its reply, in a code block you can copy.
+
+The answer is the tool call's result, so Claude waits for you while a question is up. Closing the question leaves the card open on your computer, and Claude is told you may want to talk first. NNTR, Later on an ask, pictures and grants stay on the card. Answers given this way carry `via: "dialog"` in the ledger. Logins that hcp raises by itself (gcloud, MCP servers) still only raise a card.
 
 ## Evidence reel
 
@@ -194,7 +207,23 @@ From a shell:
 claude plugin install hcp --marketplace dipseth/hcp
 ```
 
-To have it on every machine signed in to your claude.ai account, add `dipseth/hcp` as a marketplace under **Customize > Plugins > Add > Add marketplace** on claude.ai, turn on **Sync automatically**, and add the `hcp` plugin. It then arrives in Claude Code as `hcp@synced`. The cards draw in the terminal, the desktop app's Code tab and the VS Code extension; claude.ai chat and Cowork ignore mods.
+To have it on every machine signed in to your claude.ai account, add `dipseth/hcp` as a marketplace under **Customize > Plugins > Add > Add marketplace** on claude.ai, turn on **Sync automatically**, and add the `hcp` plugin. It then arrives in Claude Code as `hcp@synced`. The cards draw in the terminal, the desktop app's Code tab and the VS Code extension; claude.ai chat and Cowork ignore mods. For those, see In Claude chat.
+
+## In Claude chat
+
+`chat/` is a small MCP server with the same three cards (`ask`, `share`, `handoff`) as an [MCP App](https://modelcontextprotocol.io/extensions/apps/overview), for Claude chat and Cowork on desktop, web and phone. Claude Code treats its tools as plain text, so use the mod there.
+
+- **Send** hands Claude your answer as a message; Claude may ask you to allow it, or put it in your message box to send. **Note, no reply** leaves it as context for your next message. A choice marked `reversible: false` or `reach: shared|notifies` hides the recommendation until you pick, as in the mod.
+- **What stays in Claude Code:** holding calls that contact people, steers, automatic login handoffs, the Evidence reel and the ledger. They hook Claude Code's own events, which a chat doesn't have.
+- **Nothing is kept.** The server has no store and no sign-in: it returns a fixed line, and the card draws from the call's own arguments. What a card says does pass through it on the way.
+
+Two ways to connect it:
+
+- **On this computer only**, with nothing hosted: run `npm install && npm run build` in `chat/`, then add it to Claude Desktop's config (**Settings > Developer > Edit Config**) and restart the app:
+  `{ "mcpServers": { "hcp": { "command": "node", "args": ["<path to>/chat/dist/stdio.mjs"] } } }`
+- **Everywhere, phone included**: deploy the `chat/` folder to Vercel and add `https://<host>/mcp` as a custom connector in Claude.
+
+`npm run dev` there previews the cards at `http://localhost:3456/` with a stand-in for Claude that prints what each press sends; `npm test` checks the server. `src/view.generated.ts` is built from `view/` and committed: run `npm run build` after editing the card or `hooks/markdown.ts`.
 
 ## Developing
 

@@ -1,0 +1,1 @@
+hcp chat: an MCP server. Add https://<this host>/mcp as a connector in Claude.

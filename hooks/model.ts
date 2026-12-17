@@ -7,6 +7,8 @@ import type { Judge } from './ports'
 import { parseTags } from './reach'
 import type { ReachTag } from './reach'
 
+export { markdownToHtml, markdownToPlain } from './markdown'
+
 const PROTOCOL_HEAD = `# Human Context Protocol (hcp mod)
 
 The person has an HCP surface: clickable cards drawn inline in the chat and in an "HCP" pane. Use it whenever you need something from them, instead of prose.
@@ -35,6 +37,7 @@ Messages from the surface start with "[HCP":
   - heads-down: batch your questions into one card, keep updates to a line, don't ask about anything reversible.
   - away: don't wait on answers. Take safe, reversible defaults; leave questions as cards; make no outward-facing write (issues, PRs, Slack, deploys) until they're back.
 - "[HCP concise] on" means short replies and no recaps until it says off.
+- "[HCP phone] on" means the person is on their phone, where cards don't draw, until it says off. Keep using the same tools: ask, handoff and held calls also open a question dialog there, so those calls wait for the person, and the result itself carries the answer ("[HCP c3] … → …"): act on it. Put what they need to decide in the card's own title, detail and draft, and keep replies short.
 - "[HCP layout] ..." is the person describing how the HCP pane should look: call mcp__hcp__layout \`get\`, then \`set\` the smallest spec change that does it (with their words in \`request\`), and say in one line what changed.`
 
 /** What Claude is told, with the watched logins and any extension's rules. */
@@ -700,55 +703,4 @@ export function needsAuthServers(json: string, now: number): string[] {
   } catch {
     return []
   }
-}
-
-const escapeHtml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-
-function inlineHtml(text: string): string {
-  return escapeHtml(text)
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
-    .replace(/(^|[^*])\*([^*]+)\*/g, '$1<i>$2</i>')
-    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2">$1</a>')
-}
-
-/** Enough markdown for a chat message: headings, bullets, numbers, bold, italics, code, links. */
-export function markdownToHtml(markdown: string): string {
-  const out: string[] = []
-  let list: 'ul' | 'ol' | undefined
-  const close = () => {
-    if (list) out.push(`</${list}>`)
-    list = undefined
-  }
-  for (const line of markdown.split('\n')) {
-    const bullet = /^\s*[-*]\s+(.*)$/.exec(line)
-    const numbered = /^\s*\d+[.)]\s+(.*)$/.exec(line)
-    const heading = /^#{1,6}\s+(.*)$/.exec(line)
-    const item = bullet ?? numbered
-    if (item) {
-      const kind = bullet ? 'ul' : 'ol'
-      if (list !== kind) {
-        close()
-        out.push(`<${kind}>`)
-        list = kind
-      }
-      out.push(`<li>${inlineHtml(item[1]!)}</li>`)
-    } else {
-      close()
-      if (heading) out.push(`<p><b>${inlineHtml(heading[1]!)}</b></p>`)
-      else if (line.trim()) out.push(`<p>${inlineHtml(line)}</p>`)
-    }
-  }
-  close()
-
-  return out.join('')
-}
-
-/** The same text with markdown marks taken out, for a plain paste. */
-export function markdownToPlain(markdown: string): string {
-  return markdown
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '$1 ($2)')
 }
