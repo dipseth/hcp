@@ -609,7 +609,7 @@ test('an untagged write is judged by Jev, then haiku when Jev fails, and badged 
   const run = (input: Record<string, unknown>) => $.tool.call(input as never)
 
   expect((await run(call)).deny).toMatch(/Card r1 is up/)
-  expect(bodies[0]).toContain('jev-1.14.0')
+  expect(bodies[0]).toContain('jev-1.16.0')
   expect(JSON.parse(bodies[0]!).state).toEqual({ call: { channel: 'google-workspace execute', audience: [], content: expect.stringContaining('gmail.send') } })
 
   jevUp = false

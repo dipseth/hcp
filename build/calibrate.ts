@@ -2,6 +2,7 @@
 // the mod's own state and questions, print what the thresholds would do, and the
 // rows they get wrong. Costs about $0.001 a run.
 //   node build/calibrate.ts tests/fixtures/reach-calls.json [jev|gemini]
+// HCP_JEV_MODEL=jev-1.14.0 runs another Jev version, to compare it with the pinned one.
 // The key comes from HCP_TYPESAFE_API_KEY (Jev) or HCP_GEMINI_API_KEY (Gemini's
 // Decisions API), else its line in ~/.claude/.env; it is never printed.
 
@@ -10,7 +11,8 @@ import { homedir } from 'node:os'
 
 import { GATE_THRESHOLDS, GRANT_QUESTIONS, LEVEL_THRESHOLDS, REACH_QUESTIONS, classifyCall, gateOf, judgeState, levelOf } from '../hooks/reach.ts'
 import type { CallFacts, GrantFacts, ReachLevel } from '../hooks/reach.ts'
-import { JEV_ENDPOINT, JEV_MODEL } from '../hooks/vendor/dp.js'
+import { JEV_MODEL as PINNED } from '../hooks/jev.ts'
+import { JEV_ENDPOINT } from '../hooks/vendor/dp.js'
 
 type Fixture = {
   calls: { truth: ReachLevel; tool: string; input: Record<string, unknown> }[]
@@ -18,6 +20,7 @@ type Fixture = {
 }
 
 const judge = process.argv[3] === 'gemini' ? 'gemini' : 'jev'
+const JEV_MODEL = process.env.HCP_JEV_MODEL ?? PINNED
 const keyName = judge === 'gemini' ? 'HCP_GEMINI_API_KEY' : 'HCP_TYPESAFE_API_KEY'
 const key =
   process.env[keyName] ??
@@ -93,4 +96,4 @@ for (const pair of fixture.grants) {
   )
 }
 console.log(`  passed when it shouldn't: ${wrongPass}; held when a grant should cover it: ${wrongHold}`)
-console.log(`\n${judge}: ${tokens} input tokens ≈ $${(tokens * (judge === 'gemini' ? 0.1e-6 : 0.042e-6)).toFixed(5)}`)
+console.log(`\n${judge === 'gemini' ? GEMINI_MODEL : JEV_MODEL}: ${tokens} input tokens ≈ $${(tokens * (judge === 'gemini' ? 0.1e-6 : 0.042e-6)).toFixed(5)}`)

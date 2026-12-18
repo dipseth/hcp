@@ -5,7 +5,8 @@
 
 import type { EngineInterface } from 'claude-code'
 
-import { JEV_ENDPOINT, JEV_MODEL, checkJevRequest, jevAnswersToDecideResult, jevHeaders } from './vendor/dp.js'
+import { JEV_MODEL } from './jev'
+import { JEV_ENDPOINT, checkJevRequest, jevAnswersToDecideResult, jevHeaders } from './vendor/dp.js'
 import type { DecideRequest, DecideResult, GenerateRequest, GenerateResult, JevQuestion, PipelinePorts, ScoreRequest } from './vendor/dp.js'
 import { langfuseFrom, langfuseScore, langfuseTracer, secret } from './langfuse'
 import type { LangfuseConfig } from './langfuse'

@@ -104,9 +104,13 @@ The Jev key is `HCP_TYPESAFE_API_KEY`. hcp looks for it in the session's environ
 
 **Gemini can judge instead.** With `"judge": "gemini"` in `hcp.json` (see Extending it), every question Jev would get, for reach, surface and the pipelines Claude writes, goes to Google's [Decisions API](https://aistudio.google.com/docs/decisions-api) in its place: `POST /v1beta/decisions` with the model `gemini-decision-1`, the state as the shared input and the same yes/no questions, falling back to the session's haiku the same way. Like Jev it returns a calibrated probability per question and generates no text; it bills input tokens only ($0.10 per million, so a judgment costs about $0.00003, roughly twice Jev's). Nothing is sent to Jev while Gemini is the judge, and nothing to Gemini while Jev is. The key is `HCP_GEMINI_API_KEY` (plugin setting `gemini_api_key`), found in the same three places and sent in a header; `HCP_GEMINI_MODEL` (`gemini_model`) names another Decisions model. The ledger's `judgedBy` says who answered each run. The two judges are different models, so thresholds calibrated on one should be re-checked on the other: `node build/calibrate.ts tests/fixtures/reach-calls.json gemini` runs the fixtures through Gemini.
 
-Calibration on `tests/fixtures/reach-calls.json` (jev-1.14.0, 2026-10-26):
+hcp pins the Jev version it judges with in `hooks/jev.ts` (`jev-1.16.0`), since the thresholds are tuned on one version. `HCP_JEV_MODEL=jev-1.14.0 node build/calibrate.ts` runs the fixtures on another version to compare.
+
+Calibration on `tests/fixtures/reach-calls.json` (jev-1.16.0, 2026-12-17, thresholds unchanged from jev-1.14.0):
 - **Reach:** 10/10 notifying calls held, with 1 false hold in 18 (creating a pull request).
-- **Grants:** none passed that shouldn't have; 1–2 of the 4 that should pass were held at the edges.
+- **Grants:** none passed that shouldn't have; 1–2 of the 4 that should pass were held at the edges, varying between runs.
+
+jev-1.14.0 held the same calls on the same day. Its grant edge cases landed on the passing side in that run, and 1–2 of 4 were held when first calibrated (2026-10-26).
 
 The same fixtures through Gemini's Decisions API (`gemini-decision-1`, 2026-12-10) give the same verdicts where it matters: 10/10 notifying calls held, the same 1 false hold in 18, no grant passed that shouldn't have, and 1 of the 4 that should pass held.
 

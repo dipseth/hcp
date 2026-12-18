@@ -345,7 +345,7 @@ export function questionsFor(input: ReachInput) {
   }
 }
 
-// Tuned on tests/fixtures/reach-calls.json with build/calibrate.ts (jev-1.14.0); see the README.
+// Tuned on tests/fixtures/reach-calls.json with build/calibrate.ts on jev-1.14.0 and re-checked on jev-1.16.0; see the README.
 export const LEVEL_THRESHOLDS = { notifies: 0.5, person: 0.6, visible: 0.6, remote: 0.5 }
 export const GATE_THRESHOLDS = { same_kind: 0.7, same_audience: 0.8, sensitive: 0.4, unusual: 0.5, stopped_like: 0.5 }
 
