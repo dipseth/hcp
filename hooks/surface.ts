@@ -169,6 +169,24 @@ export function floorOf(decision: Pick<HcpDecision, 'reversible' | 'reach'>): st
   return undefined
 }
 
+/**
+ * What a surface run is filtered on in Langfuse. The route tag says what the
+ * pipeline WOULD do (`route:ask`, `route:tell`, `route:log`); these say what
+ * happened: Claude asked the person on a card (`asked-person`) or made the
+ * call itself (`decided-alone`), who it reaches, and whether the floor
+ * applies. The champion and every challenger get the same ones, so one filter
+ * finds a decision across all of them. The kind is not a tag: Claude coins
+ * dozens of kinds a month, which would bury these few, and it is already the
+ * trace's session (`decision-<kind>`).
+ */
+export function surfaceTags(decision: Pick<HcpDecision, 'source' | 'reach' | 'reversible'>): string[] {
+  return [
+    decision.source === 'ask' ? 'asked-person' : 'decided-alone',
+    ...(decision.reach ? [`reach:${decision.reach}`] : []),
+    ...(floorOf(decision) !== undefined ? ['floor'] : []),
+  ]
+}
+
 /** A pipeline's verdict with the floor applied: what it wanted is kept beside it. */
 export function withFloor<V extends { verdict: string; reason: string }>(decision: HcpDecision, v: V): V & { wanted?: string } {
   const floor = floorOf(decision)
@@ -205,20 +223,37 @@ export const SURFACE_SPEC = {
       // tell and log read the record's lower bound, not its mean: thin evidence stays asked.
       thresholds: { min_n: 5, others: 0.5, reversible: 0.5, tell: 0.7, log: 0.85, close: 0.5, contested: 0.6 },
       rules: [
-        { when: 'e.explore', branch: 'ask', reason: "'exploring: asked to keep the record honest'" },
-        { when: 'e.n < $t.min_n', branch: 'ask', reason: "'too little precedent: ' & $string(e.n) & ' like it'" },
-        { when: 'e.lastNo', branch: 'ask', reason: "'you went another way on the last one like it'" },
-        { when: 'e.others >= $t.others', branch: 'ask', reason: "'affects other people'" },
-        { when: 'e.reversible < $t.reversible', branch: 'ask', reason: "'hard to undo'" },
-        { when: 'e.contested >= $t.contested', branch: 'ask', reason: "'what you said when you last redirected Claude suggests you want a say'" },
+        // Each rule's `tags` is why it decided, as a trace tag: left out of the gate's version hash.
+        { when: 'e.explore', branch: 'ask', reason: "'exploring: asked to keep the record honest'", tags: ['why:explore'] },
+        { when: 'e.n < $t.min_n', branch: 'ask', reason: "'too little precedent: ' & $string(e.n) & ' like it'", tags: ['why:thin-precedent'] },
+        { when: 'e.lastNo', branch: 'ask', reason: "'you went another way on the last one like it'", tags: ['why:last-no'] },
+        { when: 'e.others >= $t.others', branch: 'ask', reason: "'affects other people'", tags: ['why:affects-others'] },
+        { when: 'e.reversible < $t.reversible', branch: 'ask', reason: "'hard to undo'", tags: ['why:hard-to-undo'] },
+        {
+          when: 'e.contested >= $t.contested',
+          branch: 'ask',
+          reason: "'what you said when you last redirected Claude suggests you want a say'",
+          tags: ['why:contested'],
+        },
         {
           when: 'e.lower >= $t.log and e.close < $t.close',
           branch: 'log',
           reason: "'you kept the call on ' & $string(e.n) & ' like it (at least ' & $string($round(e.lower * 100)) & '%)'",
           confidence: 'e.lower',
+          tags: ['why:record'],
         },
-        { when: 'e.lower >= $t.tell', branch: 'tell', reason: "'your record: at least ' & $string($round(e.lower * 100)) & '% kept'", confidence: 'e.lower' },
-        { branch: 'ask', reason: "'not enough of a record yet: ' & $string($round(e.rate * 100)) & '% kept on ' & $string(e.n)" },
+        {
+          when: 'e.lower >= $t.tell',
+          branch: 'tell',
+          reason: "'your record: at least ' & $string($round(e.lower * 100)) & '% kept'",
+          confidence: 'e.lower',
+          tags: ['why:record'],
+        },
+        {
+          branch: 'ask',
+          reason: "'not enough of a record yet: ' & $string($round(e.rate * 100)) & '% kept on ' & $string(e.n)",
+          tags: ['why:weak-record'],
+        },
       ],
       version: '3',
     },

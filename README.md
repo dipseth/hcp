@@ -159,6 +159,21 @@ With `HCP_LANGFUSE_PUBLIC_KEY`, `HCP_LANGFUSE_SECRET_KEY` and `HCP_LANGFUSE_BASE
 
 Traces use Langfuse's v4 (observations-first) ingestion: OTLP/HTTP JSON to `/api/public/otel/v1/traces` with `x-langfuse-ingestion-version: 4`, not the legacy `/api/public/ingestion`. Each run is built in memory and sent once when it ends, as complete spans: the root (`chain`) carries the run's input and output, decide and generate nodes are `generation`s with their cost, the rest `span`s, and the trace name, session (the pipeline's group), tags and user are copied onto every span so each observation filters alike. The root span's id is the first 16 hex of the trace id, which is how a score written later targets it. Scores go to `POST /api/public/scores`, which v4 keeps. Delivery is as before: one request per run in the background, no retries, failures dropped (the ledger has the run).
 
+**Tags: finding one sort of run.** Langfuse filters on tags, so every run carries the ones a hand reader needs, on the trace and copied to each span:
+
+| Tag | Means | On |
+|---|---|---|
+| `asked-person` | the person was asked: a held call's card, or a choice Claude put on an ask card | reach, surface |
+| `decided-alone` | nobody was asked: hcp let the call through, or Claude made the choice itself (`mcp__hcp__decided`) | reach, surface |
+| `route:<branch>` | what the pipeline said: `pass`, `badge`, `standing`, `grant`, `hold` for reach; `ask`, `tell`, `log` for surface (in shadow: what it *would* do) | all |
+| `reach:<level>` | `local`, `own`, `shared`, `notifies`, or `unknown` when nobody could judge | reach, surface |
+| `why:<slug>` | the gate rule that decided: `why:thin-precedent`, `why:explore`, `why:last-no`, `why:affects-others`, `why:hard-to-undo`, `why:contested`, `why:record`, `why:weak-record` | surface champion |
+| `floor` | the fixed floor applies (hard to undo, or reaches others): asked whatever the pipeline says | surface |
+| `judge:<who>` | who estimated: `jev`, `gemini`, `haiku`, `none` (nobody answered) or `rules` (nothing to ask) | every decide node |
+| `hcp`, `reach` / `surface` / `steers` / `external`, `pipeline:<id>` | the family and the pipeline | all |
+
+So "the choices Claude made without asking" is `surface` + `decided-alone`; "the ones it made alone that the champion would have asked about" adds `hcp-surface` + `route:ask`; "calls held for me" is `reach` + `asked-person`; "runs where Jev was down" is `judge:haiku` or `judge:none`. The tags come from three places the decision-pipeline core merges: the host (`runPipeline(..., { tags })`, here `surfaceTags(decision)`), a gate's verdict (`reachTags`, and the `tags` on each rule of the surface spec) and the decide port (`judge:`). A pipeline Claude writes can declare its own: top-level `tags` templates over the input and `tags` on a gate rule. The kind of a choice is deliberately not a tag: Claude coins dozens of kinds a month, which would bury the few tags above, and it is already the trace's session (`decision-<kind>`), so filter on the session for one kind.
+
 ### Keys on every host
 
 The keys can't ship in this public repo, so `plugin.json` declares them as `userConfig`: `typesafe_api_key`, `gemini_api_key`, `gemini_model`, `langfuse_public_key`, `langfuse_secret_key` and `langfuse_base_url`, all optional. Claude Code asks for them once on each host where the plugin is enabled, or you can set them in `/config`. The three secret keys go in the system keychain, and the others in `settings.json` under `pluginConfigs.hcp.options`. For a cloud session on claude.ai/code, set the `HCP_*` variables in that environment's settings instead. An environment variable wins over the plugin's settings for the same key.
