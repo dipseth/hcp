@@ -957,6 +957,32 @@ test('with Langfuse set, a run is one v4 OTLP trace with a span per node, and th
   // Each span is sent once: one request per run.
   expect(posts.filter(p => p.url.endsWith('/otel/v1/traces')).length).toBe(1)
 
+  // Tags say what sort of run it was: this call was held for the person, it notifies people, and who judged.
+  const tagsOf = (s: Span) => value(s, 'langfuse.trace.tags')?.arrayValue?.values.map(v => v.stringValue) ?? []
+  expect(tagsOf(root!)).toEqual(expect.arrayContaining(['asked-person', 'reach:notifies', 'route:hold']))
+  expect(tagsOf(root!)).not.toContain('decided-alone')
+  expect(tagsOf(root!).filter(t => t.startsWith('judge:')).length).toBe(1)
+
+  // A choice Claude made alone: its surface run says so, and why the gate went the way it did. The kind is the session, not a tag.
+  await $.tool.call({ tool: 'mcp__hcp__decided', title: 'Which date library?', choice: 'date-fns', kind: 'library' } as never)
+  await settle()
+  const rootsOf = (name: string) =>
+    posts
+      .filter(p => p.url.endsWith('/otel/v1/traces'))
+      .map(p => (p.body as { resourceSpans: { scopeSpans: { spans: Span[] }[] }[] }).resourceSpans[0]!.scopeSpans[0]!.spans[0]!)
+      .filter(s => s.name === name)
+  const [surface] = rootsOf('pipeline:hcp-surface')
+  expect(tagsOf(surface!)).toEqual(expect.arrayContaining(['hcp', 'surface', 'hcp-surface', 'decided-alone', 'route:ask', 'why:thin-precedent']))
+  expect(tagsOf(surface!)).not.toContain('asked-person')
+  expect(tagsOf(surface!).some(t => t.startsWith('kind:'))).toBe(false)
+  expect(value(surface!, 'langfuse.session.id')?.stringValue).toBe('decision-library')
+  // The gate's own span keeps the tags its verdict earned.
+  const surfaceSpans = posts
+    .filter(p => p.url.endsWith('/otel/v1/traces'))
+    .flatMap(p => (p.body as { resourceSpans: { scopeSpans: { spans: Span[] }[] }[] }).resourceSpans[0]!.scopeSpans[0]!.spans)
+    .filter(s => s.traceId === surface!.traceId)
+  expect(value(surfaceSpans.find(s => s.name === 'gate')!, 'langfuse.observation.metadata.tags')?.arrayValue?.values.map(v => v.stringValue)).toEqual(['why:thin-precedent'])
+
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'r1-not-now' })
   await settle()

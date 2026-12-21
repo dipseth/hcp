@@ -19,11 +19,13 @@ export type DecideResult = {
   distributionOptions?: Record<string, string[]>
   value?: unknown
   costUsd?: number
+  /** Root-trace tags this node earned, e.g. `judge:haiku`. */
+  tags?: readonly string[]
 }
 
 export type GenerateRequest = { nodeId: string; prompt: string; route: string; input: unknown }
 
-export type GenerateResult = { value: unknown; costUsd?: number; promptVersion?: string }
+export type GenerateResult = { value: unknown; costUsd?: number; promptVersion?: string; tags?: readonly string[] }
 
 export type ScoreRequest = {
   runId: string
@@ -124,7 +126,8 @@ export const runPipeline: (
   pipeline: Pipeline,
   input: unknown,
   ports: PipelinePorts,
-  options?: { runKey?: string; trigger?: string },
+  /** `tags` are added to the root trace, beside the ones the runtime derives and the pipeline declares. */
+  options?: { runKey?: string; trigger?: string; tags?: readonly string[] },
 ) => Promise<RunResult>
 
 export const submitFeedback: (

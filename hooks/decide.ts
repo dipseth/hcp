@@ -10,7 +10,7 @@ import type { HcpDecision } from '../types'
 import type { InterruptNote } from './reach'
 import { appendJsonl, appendLedger, decidePort, generatePort, ROUTES, scoresPort, tracerFor } from './ports'
 import type { Frame, Judge, Judged, Route } from './ports'
-import { SURFACE_SPEC, compileSpec, hcpRegistry, isResolved, surfaceFrame, surfacedRight, withFloor } from './surface'
+import { SURFACE_SPEC, compileSpec, hcpRegistry, isResolved, surfaceFrame, surfaceTags, surfacedRight, withFloor } from './surface'
 import { describeRegistry, renderPipelineSvg, runPipeline, submitFeedback } from './vendor/dp.js'
 import type { JevQuestion, Pipeline, PipelinePorts, RunRecord } from './vendor/dp.js'
 
@@ -105,12 +105,20 @@ const specFrame =
     return { state: { input: request.input, from: request.from }, questions: questions[request.questions ?? ''] ?? {} }
   }
 
-function specPorts($: Engine, judge: Judge, judged: Judged, file: Pick<SavedPipeline, 'questions' | 'routes' | 'spec'>, sink: (r: RunRecord) => void): PipelinePorts {
+/** `family` is the trace tag a run's sort goes by: `surface` for the champion and its challengers, `external` for the person's own. */
+function specPorts(
+  $: Engine,
+  judge: Judge,
+  judged: Judged,
+  file: Pick<SavedPipeline, 'questions' | 'routes' | 'spec'>,
+  sink: (r: RunRecord) => void,
+  family: 'surface' | 'external',
+): PipelinePorts {
   const routes = { ...ROUTES, ...file.routes }
   const generate = generatePort($, routes)
 
   return {
-    ...tracerFor($, [file.spec.id]),
+    ...tracerFor($, [family, file.spec.id]),
     decide: decidePort($, judge, judged, specFrame(file.questions)),
     generate,
     records: sink,
@@ -130,7 +138,9 @@ export async function shadow($: Engine, decision: HcpDecision, judge: Judge): Pr
     const judged: Judged = { by: 'rules', problems: [] }
     let record: RunRecord | undefined
     try {
-      const ran = await runPipeline(pipeline, decision, specPorts($, judge, judged, { questions, routes: {}, spec: { id } }, r => void (record = r)))
+      const ports = specPorts($, judge, judged, { questions, routes: {}, spec: { id } }, r => void (record = r), 'surface')
+      // What happened (asked or decided alone, the reach), beside the route tag that says what this pipeline would do.
+      const ran = await runPipeline(pipeline, decision, ports, { tags: surfaceTags(decision) })
       const verdict = ran.output as { verdict?: string; reason?: string }
       // No tracer, no run id: the run key names the run for its feedback. The floor has the last word.
       out[id] = withFloor(decision, { verdict: verdict.verdict ?? ran.route, reason: verdict.reason ?? '', runId: ran.runId ?? ran.runKey })
@@ -266,6 +276,7 @@ const PIPELINE_GUIDE = `Write a decision pipeline as a JSON spec: models estimat
 Contract: one \`fact\` and \`result\`; at least one code node with role "gate" (branches + thresholds + rules in JSONata, the last rule with no \`when\`); an edge out of the gate for every branch; at least one \`feedback\` edge landing on an earlier node (form "score" with a score config); \`eval\` { dataset, gateMetric: "score_positive" }; an acyclic graph.
 Nodes: read (call a registry primitive), decide (\`questions\`: a set name you supply in \`questions\`, each yes/no as { "type": "noul", "instructions": "... \`input.x\` ..." }: atomic facts, point at state paths with backticks; the state Jev sees is { input, from: upstream outputs }), generate (\`route\`: a route you supply in \`routes\` { model: "haiku"|"sonnet", version, system, maxTokens }), code (transform/derive/validate with \`expr\` in JSONata, or gate with \`rules\`), store (writes to ~/.claude/hcp/facts/<id>.jsonl).
 Inputs and outputs name the schema "json". Count, compare and do arithmetic in code, never in a question.
+Tags make runs findable in Langfuse: top-level \`tags\` are templates over the input (["reach:{reach}"]; one whose field is missing is dropped), and a gate rule may carry \`tags\` (["why:thin-precedent"]), earned when that rule decides. Short key:value slugs with few distinct values, never ids or free text.
 scope "internal": a challenger to how hcp surfaces decisions (input: a decision { kind, title, choice, alternatives, reversible, reach, repo, session }; branches must be ask, tell, log, and each branch's derive node returns { verdict, reason }). It only ever runs in shadow beside the champion until a trial supports it. A fixed floor sits under every surface pipeline: a decision marked reversible: false or reach shared/notifies is asked whatever the pipeline says, so don't spend nodes on that.
 scope "external": a pipeline for the person's task; run it with action "run".`
 
@@ -318,7 +329,7 @@ export async function pipelineTool($: Engine, input: Record<string, unknown>, ju
     if (!found) return `No saved pipeline "${name}". Saved: ${[...saved.keys()].join(', ') || 'none'}.`
     const judged: Judged = { by: 'rules', problems: [] }
     let record: RunRecord | undefined
-    const ran = await runPipeline(found.pipeline, input.input ?? {}, specPorts($, judge, judged, found, r => void (record = r)))
+    const ran = await runPipeline(found.pipeline, input.input ?? {}, specPorts($, judge, judged, found, r => void (record = r), 'external'))
     void appendLedger($, { type: 'pipeline-run', pipeline: name, route: ran.route, judgedBy: judged.by, record })
     const nodes = (record?.nodes ?? [])
       .filter(n => !n.skipped)
