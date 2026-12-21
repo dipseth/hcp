@@ -1,6 +1,6 @@
 {
   "name": "hcp",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Human Context Protocol: clickable cards, handoffs, no-reply notes, a reach contract that holds calls contacting people for your OK (aligned with your Claude Code permission rules and learning from your answers), steers learned from your interrupts, an Evidence reel of the links decisions rest on, and a phone switch that asks through Claude Code's question dialog over Remote Control",
   "types": "./types/index.d.ts",
   "userConfig": {

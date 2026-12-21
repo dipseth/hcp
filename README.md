@@ -104,9 +104,13 @@ The Jev key is `HCP_TYPESAFE_API_KEY`. hcp looks for it in the session's environ
 
 **Gemini can judge instead.** With `"judge": "gemini"` in `hcp.json` (see Extending it), every question Jev would get, for reach, surface and the pipelines Claude writes, goes to Google's [Decisions API](https://aistudio.google.com/docs/decisions-api) in its place: `POST /v1beta/decisions` with the model `gemini-decision-1`, the state as the shared input and the same yes/no questions, falling back to the session's haiku the same way. Like Jev it returns a calibrated probability per question and generates no text; it bills input tokens only ($0.10 per million, so a judgment costs about $0.00003, roughly twice Jev's). Nothing is sent to Jev while Gemini is the judge, and nothing to Gemini while Jev is. The key is `HCP_GEMINI_API_KEY` (plugin setting `gemini_api_key`), found in the same three places and sent in a header; `HCP_GEMINI_MODEL` (`gemini_model`) names another Decisions model. The ledger's `judgedBy` says who answered each run. The two judges are different models, so thresholds calibrated on one should be re-checked on the other: `node build/calibrate.ts tests/fixtures/reach-calls.json gemini` runs the fixtures through Gemini.
 
-Calibration on `tests/fixtures/reach-calls.json` (jev-1.14.0, 2026-10-26):
+hcp pins the Jev version it judges with in `hooks/jev.ts` (`jev-1.16.0`), since the thresholds are tuned on one version. `HCP_JEV_MODEL=jev-1.14.0 node build/calibrate.ts` runs the fixtures on another version to compare.
+
+Calibration on `tests/fixtures/reach-calls.json` (jev-1.16.0, 2026-12-17, thresholds unchanged from jev-1.14.0):
 - **Reach:** 10/10 notifying calls held, with 1 false hold in 18 (creating a pull request).
-- **Grants:** none passed that shouldn't have; 1–2 of the 4 that should pass were held at the edges.
+- **Grants:** none passed that shouldn't have; 1–2 of the 4 that should pass were held at the edges, varying between runs.
+
+jev-1.14.0 held the same calls on the same day. Its grant edge cases landed on the passing side in that run, and 1–2 of 4 were held when first calibrated (2026-10-26).
 
 The same fixtures through Gemini's Decisions API (`gemini-decision-1`, 2026-12-10) give the same verdicts where it matters: 10/10 notifying calls held, the same 1 false hold in 18, no grant passed that shouldn't have, and 1 of the 4 that should pass held.
 
@@ -154,6 +158,21 @@ There are two scopes:
 With `HCP_LANGFUSE_PUBLIC_KEY`, `HCP_LANGFUSE_SECRET_KEY` and `HCP_LANGFUSE_BASE_URL` set (in the environment, the plugin's settings or `~/.claude/.env`), every run, whether reach, surface, steers or one Claude wrote, is a Langfuse trace with a span per node. Every card answer is a score on that trace's root observation (`hold_needed`, `surfaced_right`, `steer_used`). Langfuse is best effort: the local ledger keeps everything regardless.
 
 Traces use Langfuse's v4 (observations-first) ingestion: OTLP/HTTP JSON to `/api/public/otel/v1/traces` with `x-langfuse-ingestion-version: 4`, not the legacy `/api/public/ingestion`. Each run is built in memory and sent once when it ends, as complete spans: the root (`chain`) carries the run's input and output, decide and generate nodes are `generation`s with their cost, the rest `span`s, and the trace name, session (the pipeline's group), tags and user are copied onto every span so each observation filters alike. The root span's id is the first 16 hex of the trace id, which is how a score written later targets it. Scores go to `POST /api/public/scores`, which v4 keeps. Delivery is as before: one request per run in the background, no retries, failures dropped (the ledger has the run).
+
+**Tags: finding one sort of run.** Langfuse filters on tags, so every run carries the ones a hand reader needs, on the trace and copied to each span:
+
+| Tag | Means | On |
+|---|---|---|
+| `asked-person` | the person was asked: a held call's card, or a choice Claude put on an ask card | reach, surface |
+| `decided-alone` | nobody was asked: hcp let the call through, or Claude made the choice itself (`mcp__hcp__decided`) | reach, surface |
+| `route:<branch>` | what the pipeline said: `pass`, `badge`, `standing`, `grant`, `hold` for reach; `ask`, `tell`, `log` for surface (in shadow: what it *would* do) | all |
+| `reach:<level>` | `local`, `own`, `shared`, `notifies`, or `unknown` when nobody could judge | reach, surface |
+| `why:<slug>` | the gate rule that decided: `why:thin-precedent`, `why:explore`, `why:last-no`, `why:affects-others`, `why:hard-to-undo`, `why:contested`, `why:record`, `why:weak-record` | surface champion |
+| `floor` | the fixed floor applies (hard to undo, or reaches others): asked whatever the pipeline says | surface |
+| `judge:<who>` | who estimated: `jev`, `gemini`, `haiku`, `none` (nobody answered) or `rules` (nothing to ask) | every decide node |
+| `hcp`, `reach` / `surface` / `steers` / `external`, `pipeline:<id>` | the family and the pipeline | all |
+
+So "the choices Claude made without asking" is `surface` + `decided-alone`; "the ones it made alone that the champion would have asked about" adds `hcp-surface` + `route:ask`; "calls held for me" is `reach` + `asked-person`; "runs where Jev was down" is `judge:haiku` or `judge:none`. The tags come from three places the decision-pipeline core merges: the host (`runPipeline(..., { tags })`, here `surfaceTags(decision)`), a gate's verdict (`reachTags`, and the `tags` on each rule of the surface spec) and the decide port (`judge:`). A pipeline Claude writes can declare its own: top-level `tags` templates over the input and `tags` on a gate rule. The kind of a choice is deliberately not a tag: Claude coins dozens of kinds a month, which would bury the few tags above, and it is already the trace's session (`decision-<kind>`), so filter on the session for one kind.
 
 ### Keys on every host
 

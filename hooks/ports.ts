@@ -5,7 +5,8 @@
 
 import type { EngineInterface } from 'claude-code'
 
-import { JEV_ENDPOINT, JEV_MODEL, checkJevRequest, jevAnswersToDecideResult, jevHeaders } from './vendor/dp.js'
+import { JEV_MODEL } from './jev'
+import { JEV_ENDPOINT, checkJevRequest, jevAnswersToDecideResult, jevHeaders } from './vendor/dp.js'
 import type { DecideRequest, DecideResult, GenerateRequest, GenerateResult, JevQuestion, PipelinePorts, ScoreRequest } from './vendor/dp.js'
 import { langfuseFrom, langfuseScore, langfuseTracer, secret } from './langfuse'
 import type { LangfuseConfig } from './langfuse'
@@ -146,7 +147,9 @@ export const reachFrame: Frame = request => {
  * The decide port: the frame's questions, asked of the chosen judge (Jev or
  * Gemini), then haiku. Choosing one never sends anything to the other. Nothing
  * to ask, or nobody answers: no distributions, and the nodes after it say so.
- * It never throws, so a judge outage never fails the run.
+ * It never throws, so a judge outage never fails the run. Who answered is a
+ * trace tag (`judge:jev`, `judge:haiku`, `judge:none`, `judge:rules`), so the
+ * runs a fallback judged, or nobody did, can be found in Langfuse.
  */
 export function decidePort($: Engine, judge: Judge, judged: Judged, frame: Frame = reachFrame) {
   return async (request: DecideRequest): Promise<DecideResult> => {
@@ -154,7 +157,7 @@ export function decidePort($: Engine, judge: Judge, judged: Judged, frame: Frame
     if (Object.keys(questions).length === 0) {
       judged.by = 'rules'
 
-      return { distributions: {} }
+      return { distributions: {}, tags: ['judge:rules'] }
     }
     const order = judge === 'off' ? [] : judge === 'haiku' ? (['haiku'] as const) : ([judge, 'haiku'] as const)
     for (const who of order) {
@@ -164,14 +167,14 @@ export function decidePort($: Engine, judge: Judge, judged: Judged, frame: Frame
           who === 'jev' ? await jevDecide($, state, questions) : who === 'gemini' ? await geminiDecide($, state, questions) : await haikuDecide($, state, questions)
         judged.by = who
 
-        return result
+        return { ...result, tags: [`judge:${who}`] }
       } catch (error) {
         judged.problems.push(redact(`${who}: ${(error as Error).message}`).slice(0, 160))
       }
     }
     judged.by = 'none'
 
-    return { distributions: {} }
+    return { distributions: {}, tags: ['judge:none'] }
   }
 }
 

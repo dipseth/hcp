@@ -345,7 +345,7 @@ export function questionsFor(input: ReachInput) {
   }
 }
 
-// Tuned on tests/fixtures/reach-calls.json with build/calibrate.ts (jev-1.14.0); see the README.
+// Tuned on tests/fixtures/reach-calls.json with build/calibrate.ts on jev-1.14.0 and re-checked on jev-1.16.0; see the README.
 export const LEVEL_THRESHOLDS = { notifies: 0.5, person: 0.6, visible: 0.6, remote: 0.5 }
 export const GATE_THRESHOLDS = { same_kind: 0.7, same_audience: 0.8, sensitive: 0.4, unusual: 0.5, stopped_like: 0.5 }
 
@@ -475,6 +475,16 @@ export function gateOf(level: ReachLevel | undefined, d: Distributions, hasGrant
   return { branch: 'hold' as const, reason: `near a grant, but ${misses.join(' and ')}` }
 }
 
+/**
+ * What a reach run is filtered on in Langfuse: whether hcp held the call for
+ * the person (`asked-person`) or let it through on its own (`decided-alone`),
+ * and how far the call reaches. The branch itself is already `route:<branch>`.
+ */
+export const reachTags = (branch: string, level: ReachLevel | undefined): string[] => [
+  branch === 'hold' ? 'asked-person' : 'decided-alone',
+  `reach:${level ?? 'unknown'}`,
+]
+
 const flatP = (d: Distributions) =>
   Object.fromEntries(Object.entries(d).flatMap(([k, v]) => (v[0] === undefined ? [] : [[k, Math.round(v[0] * 1000) / 1000]])))
 
@@ -527,8 +537,9 @@ export const reachPipeline = definePipeline({
         const { level, d } = args.primary as { level?: ReachLevel; d: Distributions }
 
         const input = args.input as ReachInput
+        const taken = gateOf(level, d, input.grant !== undefined, args.thresholds, input.context)
 
-        return gateOf(level, d, input.grant !== undefined, args.thresholds, input.context)
+        return { ...taken, tags: reachTags(taken.branch, level) }
       },
       version: '3',
     },
