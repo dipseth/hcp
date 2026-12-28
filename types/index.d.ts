@@ -139,6 +139,8 @@ export type HcpCard = {
   slideNotes?: Record<string, string>
   /** Links Claude attached: the evidence for the choice, also kept in the reel. */
   links?: HcpLink[]
+  /** Ask: whether it goes past what the person asked for; absent until judged. */
+  fit?: HcpFit
 }
 
 export type HcpScheduled = {
@@ -237,6 +239,8 @@ export type HcpDecision = {
   reversedFrom?: 'agreed'
   /** The person's replacement for Claude's choice, from Change on a decided card. */
   change?: string
+  /** Whether it goes past what the person asked for; absent until judged. */
+  fit?: HcpFit
   /** The reel entries (`e<n>`) that back it. */
   evidence?: string[]
   /**
@@ -246,7 +250,43 @@ export type HcpDecision = {
   shadow?: Record<string, { verdict: string; reason: string; runId?: string; wanted?: string }>
 }
 
-export type HcpMode = 'pairing' | 'heads-down' | 'away'
+export type HcpMode = 'pairing' | 'heads-down' | 'away' | 'rest'
+
+/** Whether a card or a recorded choice stays inside what the person asked for, as the scope pipeline judged it. */
+export type HcpFit = {
+  verdict: 'within' | 'beyond' | 'unsure'
+  reason: string
+  /** The scope run: the person's press is its feedback. */
+  runId?: string
+}
+
+/** Work noticed in one session and kept for another, per project, in ~/.claude/hcp/parked/. */
+export type HcpParked = {
+  /** `p<n>` within its project. */
+  id: string
+  title: string
+  /** What would start it in a session that has seen none of this one. */
+  prompt: string
+  why?: string
+  source: 'claude' | 'card' | 'suggestion'
+  at: number
+  /** Parked, or kept, last at: untouched for three weeks, it fades. */
+  touchedAt: number
+  /** Opened in a session of its own: no longer counted. */
+  startedAt?: number
+}
+
+/** The one answer to What next?, until it is taken or dismissed. */
+export type HcpNext = {
+  verdict: 'answer' | 'finish' | 'look-back' | 'parked' | 'rest'
+  reason: string
+  /** The card or parked item it points at. */
+  target?: string
+  runId?: string
+}
+
+/** The look-back section, open: what git had uncommitted when it opened. */
+export type HcpLookBack = { at: number; uncommitted?: string[] }
 
 /** A section of the HCP pane, as a layout spec names it. */
 export type HcpSectionId =
@@ -254,6 +294,9 @@ export type HcpSectionId =
   | 'auth'
   | 'waiting'
   | 'evidence'
+  | 'pace'
+  | 'look-back'
+  | 'parked'
   | 'reply'
   | 'steer'
   | 'decided'
@@ -322,6 +365,17 @@ declare module 'claude-code' {
       isAddingLink: boolean
       /** The ✎ layout field, open. */
       isAskingLayout: boolean
+      /** The person's own words this session, the first and the newest: what "beyond" is measured against. */
+      asked: string[]
+      /** This project's parked work, as last read from disk. */
+      parked: HcpParked[]
+      isShowingParked: boolean
+      /** Tab suggestions, off unless the person turns them on; kept across sessions. */
+      isSuggesting: boolean
+      /** The answer to What next?, or null. */
+      next: HcpNext | null
+      /** The look-back section, or null while closed. */
+      lookBack: HcpLookBack | null
     }
   }
 }

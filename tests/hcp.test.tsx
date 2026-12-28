@@ -1,6 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
+import { withNewSections } from '../hooks/layout'
+import { FADE_MS, addParked, freshSessionUrl, nextGate, scopeGate, splitFaded, withAsked } from '../hooks/pace'
 import { harvestLinks, kindOf, parseTypedLink } from '../hooks/evidence'
 import { callKey, classifyCall, gateOf, parseTags, recordOf, redact } from '../hooks/reach'
 import { DEFAULT_STEERS, needsBuild, notesFor, rankSteers, saidOf, withDefaults } from '../hooks/steers'
@@ -1741,4 +1743,189 @@ test('more than four options page through the dialog, and comma-joined picks rea
   const reach = { tool: 'Bash', channel: 'gh issue comment', audience: [], level: 'notifies' as const, why: '', callKey: 'k' }
   expect(reachPage({ ...card, kind: 'reach', reach: { ...reach, content: 'x'.repeat(1499) } })).toBeDefined()
   expect(reachPage({ ...card, kind: 'reach', reach: { ...reach, content: 'x'.repeat(1500) } })).toBe(undefined)
+})
+
+const ASK = {
+  tool: 'mcp__hcp__ask',
+  title: 'Also add a dark theme?',
+  detail: 'The settings page has none.',
+  options: [
+    { value: 'yes', label: 'Yes' },
+    { value: 'no', label: 'No' },
+  ],
+}
+const typed = { origin: { kind: 'composer' as const } }
+const PARKED_FILE = '/.claude/hcp/parked/hcp.json'
+
+test('the prompt box suggests nothing until the person turns it on, and then only what stays inside the task', async ($, on) => {
+  engine(on, KEYED)
+  ledger(on)
+  const answers: Record<string, number> = { extra: 0.9 }
+  jev(on, answers)
+  on('prompt.suggest', () => ({ isShown: true }))
+  on('ui.offer', () => ({ isShown: true }))
+  await $.session.start({ cwd: '/work/hcp', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: 'Fix the login redirect', ...typed } as never)
+  const offer = () => $.ui.offer({ kind: 'suggestion', place: 'prompt', id: 'prompt-suggestion' } as never)
+  const suggest = () => $.prompt.suggest({ text: 'add a dark theme too', origin: { kind: 'suggestion' } } as never)
+
+  expect(await offer()).toEqual({ isShown: false })
+  expect(await suggest()).toEqual({ isShown: false })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'pace-suggest' })
+  await settle()
+  expect(await offer()).toEqual({ isShown: true })
+  expect(await suggest()).toEqual({ isShown: false })
+  answers.extra = 0
+  expect(await suggest()).toEqual({ isShown: true })
+  await ui.unmount()
+})
+
+test('a card beyond the task draws dark on light paper, and Park keeps its work, settles it and tells Claude to let go', async ($, on) => {
+  const submitted = engine(on, KEYED)
+  const session = mock.session(on)
+  const files = ledger(on)
+  jev(on, { extra: 0.9 })
+  await $.session.start({ cwd: '/work/hcp', surface: 'vscode', isInteractive: true })
+  await $.prompt.submit({ text: 'Fix the login redirect', ...typed } as never)
+  const sent = submitted.length
+
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    const id = idOf(await $.tool.call(ASK as never))
+    await settle()
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const heading = await ui.find({ type: 'Text', text: /^c\d+ · Also add a dark theme/ })
+    expect(heading?.props.color).toBe('#0B1220')
+    expect(await ui.find({ type: 'Text', text: /BEYOND WHAT YOU ASKED/ })).toBeDefined()
+    await ui.press({ key: `${id}-park` })
+    await settle()
+    expect(await ui.find({ type: 'Text', text: /BEYOND WHAT YOU ASKED/ })).toBe(undefined)
+    expect(await ui.find({ key: 'parked-toggle' })).toBeDefined()
+    await ui.unmount()
+  }
+
+  // The same work four times is one item, and nothing started a turn.
+  const list = JSON.parse(files.get(`/home/me${PARKED_FILE}`)!) as { id: string; prompt: string }[]
+  expect(list.map(p => p.id)).toEqual(['p1'])
+  expect(list[0]!.prompt).toContain('The settings page has none.')
+  expect(submitted.length).toBe(sent)
+  expect(session.appended().map(r => JSON.stringify(r.message.content)).some(t => t.includes("don't bring it up again"))).toBe(true)
+  expect([...files.values()].join('')).toContain('"name":"scope_right"')
+})
+
+test("It's part of this clears the mark, and a card inside the task never gets one", async ($, on) => {
+  engine(on, KEYED)
+  ledger(on)
+  const answers: Record<string, number> = { extra: 0.9 }
+  jev(on, answers)
+  await $.session.start({ cwd: '/work/hcp', surface: 'vscode', isInteractive: true })
+  await $.prompt.submit({ text: 'Fix the login redirect', ...typed } as never)
+  const id = idOf(await $.tool.call(ASK as never))
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await ui.press({ key: `${id}-part` })
+  await settle()
+  expect(await ui.find({ type: 'Text', text: /BEYOND WHAT YOU ASKED/ })).toBe(undefined)
+  expect(await ui.find({ key: `${id}-send` })).toBeDefined()
+
+  answers.needed = 0.9
+  await $.tool.call({ ...ASK, title: 'Which redirect URL?' } as never)
+  await settle()
+  expect(await ui.find({ type: 'Text', text: /BEYOND WHAT YOU ASKED/ })).toBe(undefined)
+  await ui.unmount()
+})
+
+test("Claude's park tool and VS Code's session button both land on the list, which opens, starts and drops by click", async ($, on) => {
+  const submitted = engine(on)
+  const files = ledger(on)
+  const ran: string[][] = []
+  on('process.run', (_, e) => {
+    ran.push([...e.argv])
+
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  await $.session.start({ cwd: '/work/hcp', surface: 'vscode', isInteractive: true })
+  await Promise.all([
+    $.tool.call({ tool: 'mcp__hcp__park', title: 'Tidy the CSS', prompt: 'Tidy app.css' } as never),
+    $.tool.call({ tool: 'mcp__claude-vscode__suggestSession', title: 'Upgrade React', prompt: 'Upgrade React in /work' } as never),
+    $.tool.call({ tool: 'mcp__hcp__park', title: 'Write docs', prompt: 'Document the API' } as never),
+  ])
+  const list = JSON.parse(files.get(`/nonexistent${PARKED_FILE}`)!) as { id: string; title: string }[]
+  expect(list.map(p => p.id)).toEqual(['p1', 'p2', 'p3'])
+  const at = (title: string) => list.find(p => p.title === title)!.id
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  // A count, and nothing else, until it is opened.
+  expect(await ui.find({ type: 'Text', text: /Tidy the CSS/ })).toBe(undefined)
+  await ui.press({ key: 'parked-toggle' })
+  await settle()
+  expect(await ui.find({ type: 'Text', text: /Tidy the CSS/ })).toBeDefined()
+  await ui.press({ key: `${at('Upgrade React')}-fresh` })
+  await settle()
+  expect(ran[ran.length - 1]).toEqual(['open', 'vscode://anthropic.claude-code/open?prompt=Upgrade%20React%20in%20%2Fwork'])
+  expect(submitted).toEqual([])
+  await ui.press({ key: `${at('Tidy the CSS')}-here` })
+  await settle()
+  expect(submitted).toEqual([`[HCP start ${at('Tidy the CSS')}] Tidy app.css`])
+  await ui.press({ key: `${at('Write docs')}-drop` })
+  await settle()
+  expect(await ui.find({ key: 'parked-toggle' })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('What next? answers rest when nothing needs the person, and Look back opens from the records without a turn', async ($, on) => {
+  const submitted = engine(on, KEYED)
+  ledger(on)
+  jev(on, {})
+  on('process.run', (_, e) => ({
+    value: { exitCode: 0, stdout: e.argv[0] === 'git' ? ' M hooks/pace.ts\n' : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+  }))
+  await $.session.start({ cwd: '/work/hcp', surface: 'vscode', isInteractive: true })
+  await $.prompt.submit({ text: 'Fix the login redirect', ...typed } as never)
+  await $.tool.call({ tool: 'mcp__hcp__decided', title: 'Which status?', choice: '302', kind: 'approach' } as never)
+  await settle()
+  const sent = submitted.length
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await ui.press({ key: 'pace-next' })
+  await settle()
+  expect(await ui.find({ type: 'Text', text: /good place to stop/ })).toBeDefined()
+  await ui.press({ key: 'next-take' })
+  await ui.press({ key: 'pace-back' })
+  await settle()
+  expect(await ui.find({ type: 'Text', text: /· Fix the login redirect/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Which status\? → 302 \(not reviewed\)/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /M hooks\/pace\.ts/ })).toBeDefined()
+  expect(submitted.length).toBe(sent)
+  await ui.press({ key: 'back-ask' })
+  await settle()
+  expect(submitted[submitted.length - 1]).toMatch(/^\[HCP look back\].*propose nothing new/)
+  await ui.unmount()
+})
+
+test('the pace rules: unjudged is never beyond, finishing beats starting, items fade, and a saved layout slots new sections in place', () => {
+  const t = { needed: 0.6, beyond: 0.7 }
+  expect(scopeGate({}, t).branch).toBe('unsure')
+  expect(scopeGate({ needed: [0.1], extra: [0.5], menu: [0] }, t).branch).toBe('unsure')
+  expect(scopeGate({ needed: [0.9], extra: [0.9], menu: [0.9] }, t).branch).toBe('within')
+  expect(scopeGate({ needed: [0.1], extra: [0.1], menu: [0.9] }, t).branch).toBe('beyond')
+
+  const n = { unfinished: 0.6, unverified: 0.6, unreviewed: 3, fits: 0.7 }
+  const input = { asked: ['a'], lastReply: 'done', waiting: [], parked: [{ id: 'p1', title: 'x' }], unreviewed: 0 }
+  expect(nextGate(input, { unfinished: [0.9], unverified: [0.9], fits_0: [0.9] }, n).branch).toBe('finish')
+  expect(nextGate(input, { unfinished: [0], unverified: [0.9], fits_0: [0.9] }, n).branch).toBe('look-back')
+  expect(nextGate(input, { unfinished: [0], fits_0: [0.9] }, n).branch).toBe('parked')
+  expect(nextGate(input, { unfinished: [0] }, n).branch).toBe('rest')
+  expect(nextGate(input, {}, n).reason).toContain('Nobody could judge')
+
+  const { list } = addParked([], { title: 'x', prompt: 'y', source: 'claude' }, 0)
+  expect(splitFaded(list, FADE_MS).faded.length).toBe(1)
+  expect(splitFaded(list, FADE_MS - 1).kept.length).toBe(1)
+  expect(freshSessionUrl('terminal', '/a b', 'go')).toBe('claude-cli://open?cwd=%2Fa%20b&q=go')
+  expect(freshSessionUrl('vscode', '/', 'x'.repeat(5001))).toBe(undefined)
+  const asked = Array.from({ length: 30 }, (_, i) => `ask ${i}`).reduce<string[]>((l, a) => withAsked(l, a), [])
+  expect([asked.length, asked[0], asked[9]]).toEqual([10, 'ask 0', 'ask 29'])
+
+  const saved = { order: ['waiting', 'evidence', 'reply', 'decided', 'grants', 'outward', 'scheduled', 'you-sent', 'recent', 'steer', 'mode', 'auth'] }
+  expect((withNewSections(saved) as { order: string[] }).order.slice(0, 6)).toEqual(['waiting', 'evidence', 'pace', 'look-back', 'parked', 'reply'])
 })

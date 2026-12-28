@@ -22,6 +22,7 @@ Any card can carry **`links`**: the PR, issue, CI run, deploy, doc or thread the
   - **Pairing** (default): ask freely, with a card whenever a decision comes up.
   - **Heads-down**: batch questions into one card, keep updates to a line, decide reversible things without asking.
   - **Away**: don't wait on you. Take safe, reversible defaults, leave questions as cards, and make no outward-facing writes (issues, PRs, Slack, deploys) until you're back.
+  - **Rest**: finish the current step, leave things tidy, start nothing new (see Pace).
 - **Concise** toggle.
 - **📱 Phone** switch, for when you're away from the screen that draws the cards (see On your phone).
 - **Steers** sent mid-run, learned per project from the times you stopped or redirected Claude there (see Interrupts and steers). A project without enough history gets the defaults: Don't code yet, Check with me first, Narrow scope, Wrap up.
@@ -40,7 +41,7 @@ Any card can carry **`links`**: the PR, issue, CI run, deploy, doc or thread the
 **Commands:**
 
 - `/hcp phone [on|off]`: the phone switch.
-- `/hcp [pairing|heads-down|away|clear]`: open the pane. Where no pane is placed, the inbox draws inline.
+- `/hcp [pairing|heads-down|away|rest|clear]`: open the pane. Where no pane is placed, the inbox draws inline.
 - `/nntr <note>`: tell Claude something without a reply.
 - `/later [30m|2h|9am|14:30|tomorrow] <message>`: schedule a message.
 
@@ -74,6 +75,17 @@ The reel shows pinned entries first, then what backs an open card, then what Cla
 The pane's layout is a spec, not code: which sections draw, in what order, and a few options (the mode blurb, the reel's size, how its add field shows, its empty-state hint). The default puts the Evidence reel right under the cards waiting on you.
 
 To change it, press the quiet **✎ layout** at the bottom of the pane and say what you want ("evidence first, hide steers, no blurb"). Your words go to Claude, which reads the current spec with `mcp__hcp__layout get` and writes the smallest change that does it with `set`. The pane redraws at once and the row shows what you asked for. **↶ undo** goes back one spec and **reset** to the default. The spec lives in `~/.claude/hcp/layout.json`, so it holds across sessions; a malformed one falls back to the default with a toast. The cards waiting on you can't be hidden.
+
+## Pace: rest, park, look back
+
+An assistant that always has a next idea never lets you stop. In hcp, Claude may notice more work, but only you pull it. Everything here is a click in the pane's **Pace** section; there is nothing to remember.
+
+- **Rest is the default.** Claude is told that a finished task ends the turn: no "want me to also…", no menu of next steps. **☕ Rest here** goes further: finish the step, tidy up, start nothing.
+- **Tab suggestions are off.** The dim guess in the prompt box is declined before it's generated. The **Tab suggestions** switch turns it on (kept in `~/.claude/hcp/pace.json`), and hcp still drops a guess that goes past what you asked.
+- **Work beyond the task looks different.** The `hcp-scope` pipeline (`hooks/pace.ts`) compares each ask card, and each choice Claude recorded alone, with your own words and answers this session. One that goes past them draws dark on light paper, with why, and **🅿 Park for another session** first. **It's part of this** clears the mark. Both presses score the run (`scope_right`). A doubtful or unjudged card is never marked. `node build/calibrate-scope.ts` runs labelled cards past the real judge.
+- **Parked work waits quietly.** Claude's follow-up ideas (`mcp__hcp__park`), cards you park, and VS Code's suggested sessions (while Tab suggestions are off) go to one list per project, `~/.claude/hcp/parked/<project>.json`. It shows as a count until you open it. **Start in a new session** opens one with the prompt filled in and not sent; **Start here**, **Keep** and **Drop** do what they say. After three weeks untouched, an item fades from the list; the ledger keeps it.
+- **What next? answers once, when you press it.** The `hcp-next` pipeline picks from hcp's records, never from a model's ideas: a card waiting on you, then unfinished work, then something to look back on, then a parked item that carries on from this. If none earns it, the answer is to stop.
+- **↩ Look back** shows what you asked, what Claude decided alone, what went out, what's open and what git has uncommitted, from records, with no turn. **Ask Claude for its account** adds what it changed and didn't check, and tells it to propose nothing.
 
 ## Reach: calls that contact people
 

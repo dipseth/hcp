@@ -6,7 +6,9 @@
 
 import type { EngineInterface } from 'claude-code'
 
-import { appendJsonl } from './ports'
+import type { HcpParked } from '../types'
+import { splitFaded } from './pace'
+import { appendJsonl, appendLedger } from './ports'
 import type { AnswerRow, CallFacts } from './reach'
 import type { InterruptRow, SteerFile } from './steers'
 
@@ -96,6 +98,52 @@ export async function readSteers($: Engine, project: string): Promise<SteerFile 
 export async function saveSteers($: Engine, file: SteerFile) {
   const dir = await hcpDir($)
   if (dir !== undefined) await $.fs.write(steerPath(dir, file.project), `${JSON.stringify(file, null, 2)}\n`)
+}
+
+const parkedPath = (dir: string, project: string) => `${dir}/parked/${project.replace(/[^\w.-]+/g, '_')}.json`
+
+/** A project's parked work. A missing file is an empty list; one that won't parse throws, so it is never written over. */
+export async function readParked($: Engine, project: string): Promise<HcpParked[]> {
+  const dir = await hcpDir($)
+  if (dir === undefined) return []
+  const path = parkedPath(dir, project)
+  if (!(await $.fs.exists(path))) return []
+  const list = JSON.parse(await $.fs.read(path)) as unknown
+  if (!Array.isArray(list)) throw new Error('not a list')
+
+  return list as HcpParked[]
+}
+
+/**
+ * Changes a project's parked work, from what is on disk now, since another
+ * session may have added to it. Faded items leave here, each into the ledger.
+ */
+export async function changeParked($: Engine, project: string, now: number, fn: (list: HcpParked[]) => HcpParked[]): Promise<HcpParked[]> {
+  const was = await readParked($, project)
+  const { kept, faded } = splitFaded(was, now)
+  const list = fn(kept)
+  for (const item of faded) void appendLedger($, { type: 'parked-faded', project, item })
+  const dir = await hcpDir($)
+  if (dir !== undefined) await $.fs.write(parkedPath(dir, project), `${JSON.stringify(list, null, 2)}\n`)
+
+  return list
+}
+
+const PACE_FILE = 'pace.json'
+
+/** Whether the person turned Tab suggestions on; off unless they did. */
+export async function readSuggesting($: Engine): Promise<boolean> {
+  const dir = await hcpDir($)
+  try {
+    return dir !== undefined && (JSON.parse(await $.fs.read(`${dir}/${PACE_FILE}`)) as { isSuggesting?: unknown }).isSuggesting === true
+  } catch {
+    return false
+  }
+}
+
+export async function saveSuggesting($: Engine, isSuggesting: boolean) {
+  const dir = await hcpDir($)
+  if (dir !== undefined) await $.fs.write(`${dir}/${PACE_FILE}`, `${JSON.stringify({ isSuggesting })}\n`).catch(() => undefined)
 }
 
 /**

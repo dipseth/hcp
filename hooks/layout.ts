@@ -10,6 +10,9 @@ export const SECTIONS = [
   'auth',
   'waiting',
   'evidence',
+  'pace',
+  'look-back',
+  'parked',
   'reply',
   'steer',
   'decided',
@@ -23,10 +26,13 @@ export const SECTIONS = [
 export type SectionId = HcpSectionId
 
 const ABOUT: Record<SectionId, string> = {
-  mode: 'the Pairing / Heads-down / Away and Concise buttons, with the mode blurb',
+  mode: 'the Pairing / Heads-down / Away / Rest and Concise buttons, with the mode blurb',
   auth: 'a line when an MCP server needs authorizing',
   waiting: 'the cards waiting on the person',
   evidence: 'the Evidence reel: links the decisions rest on',
+  pace: 'What next?, Look back, Rest here and the Tab suggestions switch',
+  'look-back': 'what was asked, decided, sent and left open this session, while Look back is open',
+  parked: 'work kept for another session, as a count that opens',
   reply: "quick replies and the message field for Claude's last message",
   steer: 'steers for the current run',
   decided: 'choices Claude recorded, with Fine / Disagree / Change',
@@ -106,6 +112,21 @@ export function parseLayout(raw: unknown, base: Layout = DEFAULT_LAYOUT): { layo
   const request = typeof r.request === 'string' && r.request.trim() ? r.request.trim().slice(0, 200) : base.request
 
   return { layout: { order, hidden, modeBlurb, evidence, ...(request ? { request } : {}) }, problems }
+}
+
+/**
+ * A saved spec from before a section existed: the new one goes after the
+ * section it follows by default, not at the end where nobody would see it.
+ */
+export function withNewSections(raw: unknown): unknown {
+  const r = raw as { order?: unknown } | null
+  if (typeof r !== 'object' || r === null || !Array.isArray(r.order)) return raw
+  const order = r.order.filter(isSection)
+  SECTIONS.forEach((id, at) => {
+    if (!order.includes(id)) order.splice(at === 0 ? 0 : order.indexOf(SECTIONS[at - 1]!) + 1, 0, id)
+  })
+
+  return { ...r, order }
 }
 
 /** The sections to draw, in order. */
