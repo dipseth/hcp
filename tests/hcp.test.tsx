@@ -1575,6 +1575,10 @@ test('steers are drafted from redirects, ranked by code, topped up with the defa
   expect(needsBuild(undefined, 3)).toBe(true)
   expect(needsBuild({ project: 'hcp', steers: [], builtFrom: 3, builtAt: 0 }, 5)).toBe(false)
   expect(saidOf('[HCP c1] Send')).toBe(undefined)
+  // As VS Code sends it: the host's blocks first, and the paste's id on both of its tags.
+  const fromVsCode = `<ide_opened_file>The user opened a.ts</ide_opened_file><browser_instruction># Browser automation\n${'Use the tools. '.repeat(80)}</browser_instruction>test our changes\n\n<pasted_content id="b146">\nprivate words\n</pasted_content id="b146">\nthanks`
+  expect(saidOf(fromVsCode)).toBe('test our changes [paste] thanks')
+  expect(saidOf('see <pasted_content>old shape</pasted_content>')).toBe('see [paste]')
   const rows = [
     { at: 0, kind: 'aborted' as const, project: 'hcp', doing: 'pushing', calls: [{ tool: 'Bash', channel: 'git push', summary: '' }], said: 'not yet', source: 'live' as const },
     { at: 50, kind: 'mid-turn' as const, project: 'hcp', doing: '', calls: [], said: 'newer', source: 'live' as const },
@@ -1780,6 +1784,18 @@ test('the prompt box suggests nothing until the person turns it on, and then onl
   answers.extra = 0
   expect(await suggest()).toEqual({ isShown: true })
   await ui.unmount()
+})
+
+test('in VS Code the switch claims only the suggested sessions, and names the setting for the dim suggestion', async ($, on) => {
+  engine(on, KEYED)
+  ledger(on)
+  await $.session.start({ cwd: '/work/hcp', surface: 'vscode', isInteractive: true })
+  for (const [surface, label, isNamed] of [['vscode', 'Suggested sessions off', true], ['terminal', 'Tab suggestions off', false]] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ key: 'pace-suggest' }))?.props.label).toBe(label)
+    expect((await ui.find({ type: 'Text', text: /claudeCode\.promptSuggestions/ })) !== undefined).toBe(isNamed)
+    await ui.unmount()
+  }
 })
 
 test('a card beyond the task draws dark on light paper, and Park keeps its work, settles it and tells Claude to let go', async ($, on) => {

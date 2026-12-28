@@ -857,8 +857,9 @@ function paceSection(els: ElementTable, s: Snapshot, act: Actions, section: (tit
         <Button key="pace-next" label="What next?" onPress={act.whatNext}>
           {big(els, 'What next?')}
         </Button>
-        <Button key="pace-suggest" label={s.isSuggesting ? 'Tab suggestions ON' : 'Tab suggestions off'} plain dimColor onPress={act.toggleSuggesting} />
+        <Button key="pace-suggest" label={`${s.surface === 'vscode' ? 'Suggested sessions' : 'Tab suggestions'} ${s.isSuggesting ? 'ON' : 'off'}`} plain dimColor onPress={act.toggleSuggesting} />
       </Box>
+      {s.surface === 'vscode' && <Text dimColor>The dim suggestion in the message box is VS Code's own: its setting claudeCode.promptSuggestions turns it off.</Text>}
       {s.next && (
         <Box key="next" flexDirection="column">
           <Text>{s.next.reason}</Text>
