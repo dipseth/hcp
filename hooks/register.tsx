@@ -6,7 +6,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 
-import type { HcpApproval, HcpCard, HcpDecision, HcpDelivery, HcpEvidence, HcpGrant, HcpLink, HcpMedia, HcpMode, HcpOutward, HcpScheduled } from '../types'
+import type { HcpApproval, HcpCard, HcpDecision, HcpDelivery, HcpEvidence, HcpFit, HcpGrant, HcpLink, HcpLookBack, HcpMedia, HcpMode, HcpNext, HcpOutward, HcpParked, HcpScheduled } from '../types'
 import { bindInterrupts, bindSession, loadHistory, pipelineTool, resolved, shadow, shadowReport } from './decide'
 import {
   EVIDENCE_TOOL,
@@ -24,11 +24,25 @@ import {
   updateEvidence,
 } from './evidence'
 import type { EvidenceMeta } from './evidence'
-import { DEFAULT_LAYOUT, LAYOUT_TOOL, layoutDescription, layoutRequestText, parseLayout } from './layout'
+import { DEFAULT_LAYOUT, LAYOUT_TOOL, layoutDescription, layoutRequestText, parseLayout, withNewSections } from './layout'
 import type { LayoutFile } from './layout'
 import { useOptions } from './langfuse'
 import { existing, expandAll, pastedImages, prepare, saveBytes, thumbnails } from './media'
-import { allowInSettings, answerRows, interruptRows, loadMemory, pressesFor, readSteers, rememberAnswer, rememberInterrupt, rememberPress, ruleFor, saveSteers } from './memory'
+import { allowInSettings, answerRows, changeParked, interruptRows, loadMemory, pressesFor, readParked, readSteers, readSuggesting, rememberAnswer, rememberInterrupt, rememberPress, ruleFor, saveSteers, saveSuggesting } from './memory'
+import {
+  FINISH_TEXT,
+  LOOK_BACK_TEXT,
+  PARK_TOOL,
+  addParked,
+  freshSessionUrl,
+  nextFrame,
+  nextPipeline,
+  scopeFrame,
+  scopePipeline,
+  splitFaded,
+  withAsked,
+} from './pace'
+import type { NextInput, ParkFields, ScopeInput, ScopeItem } from './pace'
 import { appendLedger, decidePort, generatePort, initObservability, reachPorts, ROUTES, scoresPort, tracerFor, within } from './ports'
 import { floorOf } from './surface'
 import type { Judged } from './ports'
@@ -109,6 +123,12 @@ let linkSent = 0
 const layout = atom({ plugin: 'hcp', key: 'layout' } as const, { current: DEFAULT_LAYOUT } as LayoutFile)
 const isAddingLink = atom({ plugin: 'hcp', key: 'isAddingLink' } as const, false)
 const isAskingLayout = atom({ plugin: 'hcp', key: 'isAskingLayout' } as const, false)
+const asked = atom({ plugin: 'hcp', key: 'asked' } as const, [] as string[])
+const parked = atom({ plugin: 'hcp', key: 'parked' } as const, [] as HcpParked[])
+const isShowingParked = atom({ plugin: 'hcp', key: 'isShowingParked' } as const, false)
+const isSuggesting = atom({ plugin: 'hcp', key: 'isSuggesting' } as const, false)
+const nextStep = atom({ plugin: 'hcp', key: 'next' } as const, null as HcpNext | null)
+const lookBack = atom({ plugin: 'hcp', key: 'lookBack' } as const, null as HcpLookBack | null)
 const steerSet = atom({ plugin: 'hcp', key: 'steers' } as const, DEFAULT_STEERS as SteerDef[])
 
 const LAYOUT_FILE = '.claude/hcp/layout.json'
@@ -126,8 +146,8 @@ async function loadLayout($: Engine) {
   try {
     if (!(await $.fs.exists(path))) return
     const raw = JSON.parse(await $.fs.read(path)) as { current?: unknown; previous?: unknown }
-    const current = parseLayout(raw.current).layout
-    const previous = raw.previous === undefined ? undefined : parseLayout(raw.previous).layout
+    const current = parseLayout(withNewSections(raw.current)).layout
+    const previous = raw.previous === undefined ? undefined : parseLayout(withNewSections(raw.previous)).layout
     await update($, layout, () => ({ current, ...(previous ? { previous } : {}) }))
   } catch {
     $.ui.toast('hcp: ~/.claude/hcp/layout.json is malformed; using the default layout.')
@@ -316,6 +336,8 @@ const alwaysRules = new Set<string>()
 // The run that built this project's steers: presses and misses are its feedback.
 let steerRunId: string | undefined
 let isBuildingSteers = false
+// Claude's last reply, clipped: what What next? reads to see whether the work is finished.
+let lastReply = ''
 const STOP_WINDOW_MS = 30 * 60_000
 
 /**
@@ -573,7 +595,10 @@ async function answerCard($: Engine, id: string, delivery: HcpDelivery, note?: s
   }
   await patchCard($, id, c => ({ ...c, note: withNote.note, status: 'answered', delivery, answer: full, progress: undefined }))
   await refreshStatus($)
-  if (card.kind === 'ask') await resolveAsk($, card, withNote.note)
+  if (card.kind === 'ask') {
+    await noteAsked($, text)
+    await resolveAsk($, card, withNote.note)
+  }
 }
 
 // One question at a time: two asks in a turn would otherwise open two dialogs at once.
@@ -638,6 +663,7 @@ async function askInDialog($: Engine, card: HcpCard): Promise<string | undefined
   const text = answerText(answered, 'now')
   if (text === undefined) return undefined
   await settle($, answered, text)
+  await noteAsked($, text)
   await resolveAsk($, answered, answered.note, 'dialog')
 
   return text
@@ -1183,8 +1209,273 @@ async function maybeBuildSteers($: Engine) {
   }
 }
 
+/** The person's own words, or their answer on a card: from here on, that is part of what they asked for. */
+async function noteAsked($: Engine, text: string) {
+  // An answer keeps its words and loses its "[HCP c3]", which saidOf would take for hcp's own message.
+  const said = saidOf(text.replace(/^\[HCP [^\]]*\]\s*/, ''))
+  if (said !== undefined) await update($, asked, list => withAsked(list, said))
+}
+
+/** Is this inside what the person asked for? Undefined when they asked for nothing yet, so there is nothing to measure against. */
+async function judgeScope($: Engine, item: ScopeItem, tag: string): Promise<HcpFit | undefined> {
+  const input: ScopeInput = { asked: await read($, asked), item }
+  if (input.asked.length === 0) return undefined
+  const judged: Judged = { by: 'rules', problems: [] }
+  let record: RunRecord | undefined
+  const ran = await runPipeline(scopePipeline, input, {
+    ...tracerFor($, ['scope', tag]),
+    decide: decidePort($, judge(), judged, () => scopeFrame(input)),
+    records: r => void (record = r),
+    clock: () => Date.now(),
+  })
+  const { verdict, reason } = ran.output as Pick<HcpFit, 'verdict' | 'reason'>
+  void appendLedger($, { type: 'scope', on: tag, title: clip(item.title, 160), verdict, reason, judgedBy: judged.by, record })
+
+  return { verdict, reason, runId: ran.runId ?? ran.runKey }
+}
+
+/** Judges a card or recorded choice after it is up, so nothing waits on the judge; the mark lands when the verdict does. */
+async function markScope($: Engine, id: string, item: ScopeItem, tag: 'card' | 'decided') {
+  const fit = await judgeScope($, item, tag).catch(() => undefined)
+  if (fit === undefined) return
+  await patchCard($, id, c => ({ ...c, fit }))
+  await saveDecisions($, list => list.map(d => (d.id === id ? { ...d, fit } : d)))
+}
+
+/** What the person did with a card marked beyond: parking it says the mark was right, "part of this" says it wasn't. */
+function scoreScope($: Engine, card: HcpCard, isRight: boolean) {
+  if (card.fit?.verdict !== 'beyond' || card.fit.runId === undefined) return
+  void submitFeedback(
+    scopePipeline,
+    { runId: card.fit.runId, edgeId: 'scope-answer', value: isRight ? 1 : 0, label: isRight ? 'parked' : 'part-of-this', sourceId: 'person' },
+    { scores: scoresPort($, { cardId: card.id }) },
+  ).catch(() => undefined)
+}
+
+// One change at a time: two parks at once would each read the file before the other wrote it.
+let parking: Promise<unknown> = Promise.resolve()
+
+function editParked($: Engine, fn: (list: HcpParked[], at: number) => HcpParked[]): Promise<void> {
+  const run = parking.then(async () => {
+    const at = await $.clock.now()
+    const list = await changeParked($, project, at, l => fn(l, at))
+    await update($, parked, () => list)
+  })
+  parking = run.catch(() => undefined)
+
+  return run
+}
+
+/** This project's parked work as it is on disk now, faded items left out. */
+async function loadParked($: Engine) {
+  try {
+    const { kept } = splitFaded(await readParked($, project), await $.clock.now())
+    await update($, parked, () => kept)
+  } catch {
+    $.ui.toast(`hcp: the parked list for ${project} in ~/.claude/hcp/parked/ is malformed; fix or remove it.`)
+  }
+}
+
+async function park($: Engine, fields: ParkFields): Promise<HcpParked> {
+  let item: HcpParked | undefined
+  await editParked($, (list, at) => {
+    const added = addParked(list, fields, at)
+    item = added.item
+
+    return added.list
+  })
+  void appendLedger($, { type: 'parked', project, id: item!.id, title: item!.title, source: fields.source })
+
+  return item!
+}
+
+/** A card's work, as a message that starts it cold. */
+const promptOf = (card: HcpCard) =>
+  [
+    card.title,
+    card.detail,
+    card.draft,
+    card.options.length > 0 ? `Options considered:\n${card.options.map(o => `- ${o.label}${o.hint ? `: ${o.hint}` : ''}`).join('\n')}` : undefined,
+    'This was parked from an earlier session: look at where things stand before you start.',
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+
+/** Park on a card: the work is kept, the card is settled, and Claude is told to let it go. */
+async function parkCard($: Engine, id: string) {
+  if (busy.has(id)) return
+  busy.add(id)
+  try {
+    const card = await findCard($, id)
+    if (card?.status !== 'open') return
+    let item: HcpParked
+    try {
+      item = await park($, { title: card.title, prompt: promptOf(card), source: 'card', ...(card.fit?.verdict === 'beyond' ? {} : card.detail ? { why: clip(card.detail, 160) } : {}) })
+    } catch {
+      $.ui.toast("Couldn't write the parked list, so the card stays.")
+
+      return
+    }
+    const answer = `Parked as ${item.id}: ${card.title}`
+    await patchCard($, id, c => ({ ...c, status: 'answered', delivery: 'nntr', answer, progress: undefined }))
+    await refreshStatus($)
+    scoreScope($, card, true)
+    await deliver($, `[HCP ${id} · NNTR] Parked "${card.title}" for another session: don't do it now, and don't bring it up again here.`, 'nntr', card.agentId)
+    await resolveDecision($, id, 'dismissed')
+    $.ui.toast(`Parked as ${item.id}. It keeps.`)
+  } finally {
+    busy.delete(id)
+  }
+}
+
+async function startFresh($: Engine, id: string) {
+  const item = (await read($, parked)).find(p => p.id === id)
+  if (!item) return
+  const url = freshSessionUrl(lastSurface, cwd, item.prompt)
+  let isOpened = false
+  try {
+    isOpened = url !== undefined && (await $.process.run(['open', url], { timeoutMs: 10_000 })).exitCode === 0
+  } catch {
+    // Not a Mac, or nothing answers the link: the clipboard still works.
+  }
+  if (!isOpened) {
+    const { isCopied } = await $.ui.copy({ text: item.prompt })
+    $.ui.toast(isCopied ? "Couldn't open a session. The prompt is on your clipboard: paste it in a new one." : "Couldn't open a session or reach the clipboard. It stays parked.")
+
+    return
+  }
+  await editParked($, (list, at) => list.map(p => (p.id === id ? { ...p, startedAt: at } : p)))
+  $.ui.toast('Opening a new session with it filled in. Nothing is sent until you press Enter.')
+}
+
+/** What next?: one answer, from hcp's records, and rest unless something earns its place. */
+async function whatNext($: Engine) {
+  await loadParked($)
+  const input: NextInput = {
+    asked: await read($, asked),
+    lastReply,
+    waiting: (await openCards($)).map(c => ({ id: c.id, title: c.title })),
+    parked: (await read($, parked)).filter(p => p.startedAt === undefined).map(p => ({ id: p.id, title: p.title })).reverse(),
+    unreviewed: liveDecisions.filter(d => d.source === 'decided' && d.outcome === 'pending').length,
+  }
+  const judged: Judged = { by: 'rules', problems: [] }
+  let record: RunRecord | undefined
+  // A card waiting settles it: nothing to ask a judge.
+  const frame = () => (input.waiting.length > 0 ? { state: {}, questions: {} } : nextFrame(input))
+  const ran = await runPipeline(nextPipeline, input, {
+    ...tracerFor($, ['next']),
+    decide: decidePort($, judge(), judged, frame),
+    records: r => void (record = r),
+    clock: () => Date.now(),
+  })
+  const { verdict, reason } = ran.output as Pick<HcpNext, 'verdict' | 'reason'>
+  void appendLedger($, { type: 'next', project, verdict, reason, judgedBy: judged.by, record })
+  await update($, nextStep, () => ({ verdict, reason, runId: ran.runId ?? ran.runKey }))
+}
+
+/** The person took the answer to What next?, or closed it: the run's feedback either way. */
+async function settleNext($: Engine, isTaken: boolean): Promise<HcpNext | null> {
+  const was = await read($, nextStep)
+  if (was === null) return null
+  await update($, nextStep, () => null)
+  if (was.runId !== undefined) {
+    void submitFeedback(
+      nextPipeline,
+      { runId: was.runId, edgeId: 'next-answer', value: isTaken ? 1 : 0, label: was.verdict, sourceId: 'person' },
+      { scores: scoresPort($, { project }) },
+    ).catch(() => undefined)
+  }
+
+  return was
+}
+
+async function openLookBack($: Engine) {
+  let uncommitted: string[] | undefined
+  try {
+    const ran = await $.process.run(['git', '-C', cwd, 'status', '--short'], { timeoutMs: 10_000 })
+    if (ran.exitCode === 0) uncommitted = ran.stdout.split('\n').map(l => l.trim()).filter(Boolean)
+  } catch {
+    // No git here: the section leaves it out.
+  }
+  const at = await $.clock.now()
+  await update($, lookBack, () => ({ at, ...(uncommitted ? { uncommitted } : {}) }))
+}
+
 function actionsFor($: Engine): Actions {
   return {
+    park: id => void parkCard($, id),
+    partOfThis: id =>
+      void (async () => {
+        const card = await findCard($, id)
+        if (card?.fit?.verdict !== 'beyond') return
+        scoreScope($, card, false)
+        const fit: HcpFit = { verdict: 'within', reason: 'you said so' }
+        await patchCard($, id, c => ({ ...c, fit }))
+        await saveDecisions($, list => list.map(d => (d.id === id ? { ...d, fit } : d)))
+        await noteAsked($, `"${card.title}" is part of this.`)
+      })(),
+    toggleParked: () =>
+      void (async () => {
+        await loadParked($)
+        await update($, isShowingParked, value => !value)
+      })(),
+    startFresh: id => void startFresh($, id).catch(() => $.ui.toast("Couldn't update the parked list.")),
+    startHere: id =>
+      void (async () => {
+        const item = (await read($, parked)).find(p => p.id === id)
+        if (!item) return
+        await editParked($, list => list.filter(p => p.id !== id))
+        await noteAsked($, item.title)
+        $.ui.toast(sentToast(isTurnRunning))
+        await deliver($, `[HCP start ${id}] ${item.prompt}`, 'now')
+      })().catch(() => $.ui.toast("Couldn't update the parked list.")),
+    keepParked: id =>
+      void editParked($, (list, at) => list.map(p => (p.id === id ? { ...p, touchedAt: at } : p))).then(
+        () => $.ui.toast('Kept for another three weeks.'),
+        () => $.ui.toast("Couldn't update the parked list."),
+      ),
+    dropParked: id =>
+      void editParked($, list => list.filter(p => p.id !== id)).then(
+        () => $.ui.toast('Dropped.'),
+        () => $.ui.toast("Couldn't update the parked list."),
+      ),
+    whatNext: () => void whatNext($).catch(() => $.ui.toast("hcp couldn't work that out.")),
+    takeNext: () =>
+      void (async () => {
+        const taken = await settleNext($, true)
+        if (taken === null) return
+        if (taken.verdict === 'answer') {
+          const [first] = await openCards($)
+          if (!first) return
+          await update($, active, () => first.id)
+          await $.ui.focus({ requestId: PANE, key: focusKey(first) }).catch(() => undefined)
+        } else if (taken.verdict === 'finish') {
+          $.ui.toast(sentToast(isTurnRunning))
+          await deliver($, FINISH_TEXT, 'now')
+        } else if (taken.verdict === 'look-back') {
+          await openLookBack($)
+        } else if (taken.verdict === 'parked') {
+          await update($, isShowingParked, () => true)
+        }
+      })(),
+    closeNext: () => void settleNext($, false),
+    toggleLookBack: () => 
+      void (async () => {
+        if ((await read($, lookBack)) === null) await openLookBack($)
+        else await update($, lookBack, () => null)
+      })(),
+    askLookBack: () =>
+      void (async () => {
+        $.ui.toast(sentToast(isTurnRunning))
+        await deliver($, LOOK_BACK_TEXT, 'now')
+      })(),
+    toggleSuggesting: () =>
+      void (async () => {
+        let isOn = false
+        await update($, isSuggesting, value => (isOn = !value))
+        await saveSuggesting($, isOn)
+        $.ui.toast(isOn ? 'Tab suggestions on, minus the ones that go past what you asked.' : 'Tab suggestions off.')
+      })(),
     pick: (id, value) =>
       void patchCard($, id, c => {
         const isPicked = c.picked.includes(value)
@@ -1348,6 +1639,7 @@ function actionsFor($: Engine): Actions {
           $.ui.toast('Noted. Claude sees it without replying.')
         } else {
           $.ui.toast(sentToast(isTurnRunning))
+          await noteAsked($, text)
           await deliver($, text, 'now')
         }
       })(),
@@ -1513,6 +1805,13 @@ async function snapshot($: Engine, surface: RenderSurface): Promise<Snapshot> {
     isAskingLayout: await read($, isAskingLayout),
     steers: await read($, steerSet),
     project,
+    asked: await read($, asked),
+    parked: (await read($, parked)).filter(p => p.startedAt === undefined).reverse(),
+    isShowingParked: await read($, isShowingParked),
+    isSuggesting: await read($, isSuggesting),
+    next: await read($, nextStep),
+    lookBack: await read($, lookBack),
+    alone: (await read($, decisions)).filter(d => d.source === 'decided'),
   }
 }
 
@@ -1641,6 +1940,9 @@ export const register: Register = (on, options) => {
     bindSession(() => liveDecisions)
     await loadHistory($)
     await initObservability($)
+    await loadParked($)
+    const wantsSuggestions = await readSuggesting($)
+    await update($, isSuggesting, () => wantsSuggestions)
 
     await Promise.all([
       $.tool.register(withTweak(ASK_TOOL)),
@@ -1650,10 +1952,11 @@ export const register: Register = (on, options) => {
       $.tool.register(withTweak(PIPELINE_TOOL)),
       $.tool.register(withTweak(EVIDENCE_TOOL)),
       $.tool.register(withTweak(LAYOUT_TOOL)),
+      $.tool.register(withTweak(PARK_TOOL)),
       $.command.register({
         name: 'hcp',
         description: 'Open the HCP pane: cards waiting on you, quick replies, steers, mode',
-        argumentHint: '[pairing|heads-down|away|phone|clear|shadow]',
+        argumentHint: '[pairing|heads-down|away|rest|phone|clear|shadow]',
       }),
       $.command.register({
         name: 'nntr',
@@ -1692,6 +1995,7 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
       isTurnRunning = false
+      lastReply = clip(e.answer.trim(), 3000)
       // The person stopped it: what was on screen is kept until they say why, in their next message.
       if (e.isAborted) {
         pendingStop = { at: await $.clock.now(), kind: 'aborted', session: sessionId, doing: clip(e.answer.replace(/\s+/g, ' '), 300), calls: turnCalls }
@@ -1706,6 +2010,37 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: /^mcp__hcp__layout$/ }, async ($, e) => ({
     result: await layoutTool($, e as unknown as Record<string, unknown>),
   })).catch(() => ({ deny: 'hcp could not change the layout; tell the person in a line.' }))
+
+  on('tool.call', { tool: /^mcp__hcp__park$/ }, async ($, e) => {
+    const input = e as unknown as Record<string, unknown>
+    if (typeof input.title !== 'string' || !input.title.trim() || typeof input.prompt !== 'string' || !input.prompt.trim()) {
+      return { deny: 'park needs a `title` and the `prompt` that would start it.' }
+    }
+    const item = await park($, { title: input.title, prompt: input.prompt, source: 'claude', ...(typeof input.why === 'string' && input.why.trim() ? { why: input.why.trim() } : {}) })
+
+    return { result: `Parked as ${item.id}. It keeps; no need to mention it.` }
+  }).catch(() => ({ deny: 'hcp could not park it; name it in one line at the end instead.' }))
+
+  // VS Code's own "start a session for this" button is the same push in another place: it goes on the list.
+  on('tool.call', { tool: /^mcp__claude-vscode__suggestSession$/ }, async ($, e, next) => {
+    const input = e as unknown as Record<string, unknown>
+    if ((await read($, isSuggesting)) || typeof input.title !== 'string' || typeof input.prompt !== 'string') return next(e)
+    const item = await park($, { title: input.title, prompt: input.prompt, source: 'suggestion' })
+
+    return { result: `hcp put this on the person's Parked list as ${item.id} instead of showing a button. They'll see it when they look; no need to mention it.` }
+  }).catch(($, e, next) => next(e))
+
+  // The prompt box suggests nothing unless the person turned that on. Declined here, it isn't even generated.
+  on('ui.offer', { kind: 'suggestion' }, async ($, e, next) => ((await read($, isSuggesting)) ? next(e) : { isShown: false }))
+
+  // Turned on, a suggestion still has to stay inside what they asked for. Other plugins' own are theirs.
+  on('prompt.suggest', async ($, e, next) => {
+    if (e.origin.kind !== 'suggestion') return next(e)
+    if (!(await read($, isSuggesting))) return { isShown: false }
+    const fit = await judgeScope($, { title: e.text }, 'suggestion').catch(() => undefined)
+
+    return fit?.verdict === 'beyond' ? { isShown: false } : next(e)
+  })
 
   on('tool.call', { tool: /^mcp__hcp__evidence$/ }, async ($, e) => ({
     result: await evidenceTool($, e as unknown as Record<string, unknown>),
@@ -1808,6 +2143,7 @@ export const register: Register = (on, options) => {
       ...(reversible !== undefined ? { reversible } : {}),
       ...(blind ? { blind } : {}),
     })
+    void markScope($, card.id, { title: card.title, ...(card.detail ? { detail: card.detail } : {}), options: options.map(o => o.label) }, 'card')
 
     return { result: ((await inDialog($, card.id, c => askInDialog($, c))) ?? (await unansweredText($, card))) + pictures.note }
   }).catch(() => ({ deny: 'hcp could not post the card; ask in prose this time.' }))
@@ -1831,6 +2167,8 @@ export const register: Register = (on, options) => {
       ...(typeof input.reversible === 'boolean' ? { reversible: input.reversible } : {}),
       ...(['local', 'own', 'shared', 'notifies'].includes(input.reach as string) ? { reach: input.reach as HcpDecision['reach'] } : {}),
     })
+
+    void markScope($, decision.id, { title: decision.title, choice: input.choice, ...(decision.why ? { why: decision.why } : {}) }, 'decided')
 
     return { result: `Recorded ${decision.id}. Carry on; the person can disagree from the pane ("[HCP ${decision.id}] I disagree …").` }
   }).catch(() => ({ result: 'hcp could not record it; carry on.' }))
@@ -1886,6 +2224,11 @@ export const register: Register = (on, options) => {
   // and unawaited work; the reads start first, since the engine answers them only in flight.
   on('prompt.submit', async ($, e, next) => {
     if (e.origin.kind === 'composer' && !e.command) void noteRedirect($, e.text).catch(() => undefined)
+    // The desktop app, VS Code and the phone hand the person's words over as `sdk` or `bridge`.
+    if (['composer', 'sdk', 'bridge'].includes(e.origin.kind) && !e.command && !e.text.startsWith('[HCP')) {
+      await noteAsked($, e.text).catch(() => undefined)
+      await update($, nextStep, () => null)
+    }
     const images = (e.attachments ?? []).filter(a => a.type === 'image')
     if (images.length === 0 || e.origin.kind !== 'composer') return next(e)
     const reads = images.map(a =>
@@ -1937,7 +2280,7 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'hcp' }, async ($, e) => {
     const arg = e.args.trim()
-    if (arg === 'pairing' || arg === 'heads-down' || arg === 'away') {
+    if (arg === 'pairing' || arg === 'heads-down' || arg === 'away' || arg === 'rest') {
       actionsFor($).setMode(arg as HcpMode)
 
       return { text: `HCP mode: ${arg}.` }

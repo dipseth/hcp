@@ -5,7 +5,7 @@
 
 import type { ElementTable, RenderChildren, RenderNode, RenderSurface } from 'claude-code'
 
-import type { HcpCard, HcpDecision, HcpDelivery, HcpEvidence, HcpGrant, HcpLink, HcpMedia, HcpMode, HcpOutward, HcpScheduled } from '../types'
+import type { HcpCard, HcpDecision, HcpDelivery, HcpEvidence, HcpFit, HcpGrant, HcpLink, HcpLookBack, HcpMedia, HcpMode, HcpNext, HcpOutward, HcpParked, HcpScheduled } from '../types'
 import { KIND_ICON } from './evidence'
 import { drawnSections } from './layout'
 import type { Layout, SectionId } from './layout'
@@ -70,6 +70,22 @@ export type Actions = {
   askLayout: (text: string) => void
   undoLayout: () => void
   resetLayout: () => void
+  /** Keep a card's work for another session; or say a card marked beyond the task belongs to it. */
+  park: (id: string) => void
+  partOfThis: (id: string) => void
+  toggleParked: () => void
+  /** Open parked work in a new session, start it here, keep it from fading, or let it go. */
+  startFresh: (id: string) => void
+  startHere: (id: string) => void
+  keepParked: (id: string) => void
+  dropParked: (id: string) => void
+  /** One answer to "what next?", only when asked; take it or close it. */
+  whatNext: () => void
+  takeNext: () => void
+  closeNext: () => void
+  toggleLookBack: () => void
+  askLookBack: () => void
+  toggleSuggesting: () => void
 }
 
 export type Snapshot = {
@@ -109,6 +125,15 @@ export type Snapshot = {
   /** This project's steer buttons: learned from its redirects, or the defaults. */
   steers: SteerDef[]
   project: string
+  asked: string[]
+  /** Parked and not started yet, newest first. */
+  parked: HcpParked[]
+  isShowingParked: boolean
+  isSuggesting: boolean
+  next: HcpNext | null
+  lookBack: HcpLookBack | null
+  /** Every choice Claude recorded this session, oldest first. */
+  alone: HcpDecision[]
 } & Pictures
 
 /** How pictures draw: the terminal's Image reads files, other surfaces' Svg carries bytes. */
@@ -131,12 +156,16 @@ export const THEME = {
   pairing: '#14B8A6',
   'heads-down': '#8B5CF6',
   away: '#F59E0B',
+  rest: '#94A3B8',
   ask: '#38BDF8',
   handoff: '#FB7185',
   share: '#34D399',
   reach: '#F97316',
   on: '#22C55E',
   ink: '#0B1220',
+  /** Beyond the task: dark words on light paper, unlike anything else in the pane. */
+  beyond: '#EAB308',
+  paper: '#FEF3C7',
 } as const
 
 export const MODES: Record<HcpMode, { label: string; icon: string; blurb: string }> = {
@@ -151,6 +180,7 @@ export const MODES: Record<HcpMode, { label: string; icon: string; blurb: string
     icon: '☾',
     blurb: "Claude won't wait: safe, reversible defaults, questions left as cards, no issue, PR, Slack or deploy writes.",
   },
+  rest: { label: 'Rest', icon: '☕', blurb: 'Claude finishes the step it is on, leaves things tidy and starts nothing new. Ideas get parked.' },
 }
 
 const DELIVERED: Record<HcpDelivery, string> = { now: 'sent', nntr: 'noted, no reply', later: 'scheduled' }
@@ -613,6 +643,30 @@ function reachCard(els: ElementTable, card: HcpCard, act: Actions, ctx: CardCont
   )
 }
 
+const isBeyond = (fit: HcpFit | undefined) => fit?.verdict === 'beyond'
+
+/**
+ * The top of a card that goes past what the person asked for: light paper with
+ * dark words. Only words sit on it, each with its own color, since buttons,
+ * fields and markdown draw in the theme's colors and would vanish on it.
+ */
+function paper(els: ElementTable, card: HcpCard) {
+  const { Box, Text } = els
+
+  return (
+    <Box key={`${card.id}-paper`} flexDirection="column" flexGrow={1} backgroundColor={THEME.paper} paddingX={1}>
+      <Text color={THEME.ink} bold>
+        ↗ BEYOND WHAT YOU ASKED
+      </Text>
+      <Text color={THEME.ink}>{card.fit!.reason}</Text>
+      <Text color={THEME.ink} weight="bold" size="title">
+        {card.id} · {card.title}
+      </Text>
+      {card.detail && <Text color={THEME.ink}>{card.detail}</Text>}
+    </Box>
+  )
+}
+
 export function cardView(els: ElementTable, card: HcpCard, act: Actions, ctx: CardContext) {
   if (card.status === 'queued') return queuedRow(els, card)
   if (card.status !== 'open') return answeredRow(els, card)
@@ -622,7 +676,8 @@ export function cardView(els: ElementTable, card: HcpCard, act: Actions, ctx: Ca
   const { Box, Text, Button, Markdown } = els
   const Input = 'Input' in els ? els.Input : undefined
   const id = card.id
-  const color = THEME[card.kind]
+  const beyond = isBeyond(card.fit)
+  const color = beyond ? THEME.beyond : THEME[card.kind]
   const service = card.service === undefined ? undefined : services()[card.service]
 
   const laterLabel = ctx.laterLabel
@@ -695,7 +750,8 @@ export function cardView(els: ElementTable, card: HcpCard, act: Actions, ctx: Ca
         <Button key={`${id}-nntr`} label="Noted · no reply" onPress={() => act.answer(id, 'nntr')}>
           {big(els, '✓ Noted · no reply')}
         </Button>
-        {later}
+        {!beyond && later}
+        {!beyond && <Button key={`${id}-park`} label="🅿 Park" dimColor onPress={() => act.park(id)} />}
       </Box>
     ) : card.kind === 'share' ? (
       <Box flexDirection="row" flexWrap="wrap" gap={1}>
@@ -725,17 +781,29 @@ export function cardView(els: ElementTable, card: HcpCard, act: Actions, ctx: Ca
   return (
     <Box key={`card-${id}`} flexDirection="column" borderStyle="round" borderColor={color} paddingX={1}>
       <Box flexDirection="row" justifyContent="space-between">
-        <Text>
-          {ctx.hasKeys && <Text color={color}>▸ </Text>}
-          {badge(els, id, color)}{' '}
-          <Text weight="bold" size="title">
-            {card.kind === 'handoff' ? '⛔ ' : ''}
-            {card.title}
+        {beyond ? (
+          paper(els, card)
+        ) : (
+          <Text>
+            {ctx.hasKeys && <Text color={color}>▸ </Text>}
+            {badge(els, id, color)}{' '}
+            <Text weight="bold" size="title">
+              {card.kind === 'handoff' ? '⛔ ' : ''}
+              {card.title}
+            </Text>
           </Text>
-        </Text>
+        )}
         <Button key={`${id}-x`} label="×" role="dismiss" plain dimColor {...key('x')} onPress={() => act.dismiss(id)} />
       </Box>
-      {card.detail && <Text dimColor>{card.detail}</Text>}
+      {beyond && (
+        <Box flexDirection="row" flexWrap="wrap" gap={1}>
+          <Button key={`${id}-park`} label="🅿 Park for another session" variant="primary" onPress={() => act.park(id)}>
+            {big(els, '🅿 Park for another session', color)}
+          </Button>
+          <Button key={`${id}-part`} label="It's part of this" onPress={() => act.partOfThis(id)} />
+        </Box>
+      )}
+      {!beyond && card.detail && <Text dimColor>{card.detail}</Text>}
       {card.audience && <Text dimColor>For: {card.audience}</Text>}
       {linksRow(els, id, card.links, act)}
       {card.draft && <Markdown text={card.draft} />}
@@ -763,6 +831,110 @@ export function cardView(els: ElementTable, card: HcpCard, act: Actions, ctx: Ca
   )
 }
 
+const NEXT_LABEL: Record<HcpNext['verdict'], string> = {
+  answer: 'Take me to it',
+  finish: 'Finish it, then stop',
+  'look-back': 'Look back',
+  parked: 'Open the parked list',
+  rest: 'Good. Rest here',
+}
+
+/** Rest, one next step on request, looking back, and whether the prompt box may suggest. */
+function paceSection(els: ElementTable, s: Snapshot, act: Actions, section: (title: string) => RenderNode) {
+  const { Box, Text, Button } = els
+  const isResting = s.mode === 'rest'
+
+  return (
+    <Box flexDirection="column">
+      {section('Pace')}
+      <Box flexDirection="row" flexWrap="wrap" gap={1}>
+        <Button key="pace-rest" label={isResting ? '☕ Resting' : '☕ Rest here'} variant={isResting ? 'primary' : 'secondary'} onPress={() => act.setMode(isResting ? 'pairing' : 'rest')}>
+          {big(els, isResting ? '✓ ☕ Resting' : '☕ Rest here', isResting ? THEME.rest : undefined)}
+        </Button>
+        <Button key="pace-back" label="↩ Look back" variant={s.lookBack ? 'primary' : 'secondary'} onPress={act.toggleLookBack}>
+          {big(els, '↩ Look back')}
+        </Button>
+        <Button key="pace-next" label="What next?" onPress={act.whatNext}>
+          {big(els, 'What next?')}
+        </Button>
+        <Button key="pace-suggest" label={s.isSuggesting ? 'Tab suggestions ON' : 'Tab suggestions off'} plain dimColor onPress={act.toggleSuggesting} />
+      </Box>
+      {s.next && (
+        <Box key="next" flexDirection="column">
+          <Text>{s.next.reason}</Text>
+          <Box flexDirection="row" gap={1}>
+            <Button key="next-take" label={NEXT_LABEL[s.next.verdict]} variant="primary" onPress={act.takeNext} />
+            <Button key="next-close" label="Not that" plain dimColor onPress={act.closeNext} />
+          </Box>
+        </Box>
+      )}
+    </Box>
+  )
+}
+
+const DECIDED_HOW: Partial<Record<HcpDecision['outcome'], string>> = { pending: 'not reviewed', agreed: 'you kept it', disagreed: 'you disagreed' }
+
+/** The session so far, from hcp's own records: no model writes any of it. */
+function lookBackSection(els: ElementTable, s: Snapshot, act: Actions, section: (title: string) => RenderNode) {
+  if (!s.lookBack) return null
+  const { Box, Text, Button } = els
+  const open = s.cards.filter(c => c.status === 'open')
+  const files = s.lookBack.uncommitted
+  const rows = (title: string, lines: string[], none: string) => (
+    <Box key={`back-${title}`} flexDirection="column">
+      <Text bold>{title}</Text>
+      {lines.length === 0 ? <Text dimColor>{none}</Text> : lines.map(line => <Text>· {line}</Text>)}
+    </Box>
+  )
+
+  return (
+    <Box flexDirection="column" gap={1}>
+      {section('Looking back')}
+      {rows('You asked for', s.asked.map(a => clip(a, 140)), 'Nothing recorded yet.')}
+      {rows(
+        'Claude decided alone',
+        s.alone.map(d => `${d.id} ${clip(d.title, 70)} → ${clip(d.choice ?? '', 60)} (${DECIDED_HOW[d.outcome] ?? d.outcome}${isBeyond(d.fit) ? ', beyond what you asked' : ''})`),
+        'Nothing it recorded.',
+      )}
+      {rows('Went out', s.outward.map(o => `${o.channel}${o.verdict === 'hold' ? ' (held)' : ''}`), 'Nothing left this machine that hcp saw.')}
+      {rows('Still open', open.map(c => `${c.id} ${clip(c.title, 90)}`), 'No cards.')}
+      {files !== undefined &&
+        rows(`Uncommitted in git (${files.length})`, [...files.slice(0, 10), ...(files.length > 10 ? [`and ${files.length - 10} more`] : [])], 'Nothing.')}
+      <Box flexDirection="row" gap={1}>
+        <Button key="back-ask" label="Ask Claude for its account" onPress={act.askLookBack} />
+        <Button key="back-close" label="Close" plain dimColor onPress={act.toggleLookBack} />
+      </Box>
+    </Box>
+  )
+}
+
+/** A count, until the person opens it: parked work asks for nothing. */
+function parkedSection(els: ElementTable, s: Snapshot, act: Actions) {
+  if (s.parked.length === 0) return null
+  const { Box, Text, Button } = els
+
+  return (
+    <Box flexDirection="column">
+      <Button key="parked-toggle" label={`🅿 ${s.parked.length} parked ${s.isShowingParked ? '▾' : '▸'}`} plain dimColor onPress={act.toggleParked} />
+      {s.isShowingParked &&
+        s.parked.map(p => (
+          <Box key={`parked-${p.id}`} flexDirection="column">
+            <Text>
+              {badge(els, p.id, THEME.rest)} {p.title}
+            </Text>
+            {p.why && <Text dimColor>{clip(p.why, 120)}</Text>}
+            <Box flexDirection="row" flexWrap="wrap" gap={1}>
+              <Button key={`${p.id}-fresh`} label="Start in a new session" onPress={() => act.startFresh(p.id)} />
+              <Button key={`${p.id}-here`} label="Start here" dimColor onPress={() => act.startHere(p.id)} />
+              <Button key={`${p.id}-keep`} label="Keep" plain dimColor onPress={() => act.keepParked(p.id)} />
+              <Button key={`${p.id}-drop`} label="Drop" plain dimColor onPress={() => act.dropParked(p.id)} />
+            </Box>
+          </Box>
+        ))}
+      {s.isShowingParked && <Text dimColor>Left alone for three weeks, an item fades from the list.</Text>}
+    </Box>
+  )
+}
 
 export function inbox(els: ElementTable, s: Snapshot, act: Actions) {
   const { Box, Text, Button } = els
@@ -839,6 +1011,9 @@ export function inbox(els: ElementTable, s: Snapshot, act: Actions) {
         )}
       </Box>),
     'evidence': (evidenceReel(els, s, act, section)),
+    'pace': paceSection(els, s, act, section),
+    'look-back': lookBackSection(els, s, act, section),
+    'parked': parkedSection(els, s, act),
     'reply': (<Box flexDirection="column">
         {section("Reply to Claude's last message")}
         <Box flexDirection="row" flexWrap="wrap" gap={1}>
@@ -909,6 +1084,11 @@ export function inbox(els: ElementTable, s: Snapshot, act: Actions) {
                   {badge(els, d.id, THEME.ask)} {d.title} <Text bold>→ {d.choice}</Text>
                   {d.why ? <Text dimColor> · {clip(d.why, 80)}</Text> : ''}
                 </Text>
+                {isBeyond(d.fit) && (
+                  <Text backgroundColor={THEME.paper} color={THEME.ink}>
+                    {` ↗ Beyond what you asked: ${d.fit!.reason} `}
+                  </Text>
+                )}
                 {surface && (
                   <Text dimColor>
                     shadow would {surface.verdict}: {clip(surface.reason, 90)}
