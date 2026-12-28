@@ -52,11 +52,12 @@ const clip = (text: string, max: number) => (text.length <= max ? text : `${text
 
 /** What the person typed, made safe to keep: secrets out, hcp's own replies skipped. */
 export function saidOf(text: string): string | undefined {
-  // Tags the host adds around a message (an opened file, a command's output) are not what the person said.
-  const t = text.replace(/<(local-command-[a-z]+|ide_[a-z_]+|system-reminder|command-[a-z]+)>[\s\S]*?<\/\1>/g, '').trim()
+  // Tags the host adds around a message (an opened file, browser instructions, a command's output) are not what the person said.
+  const t = text.replace(/<(local-command-[a-z]+|ide_[a-z_]+|browser_instruction|system-reminder|command-[a-z]+)>[\s\S]*?<\/\1>/g, '').trim()
   if (!t || t.startsWith('[HCP') || t.startsWith('/') || t.startsWith('<command-')) return undefined
 
-  return clip(redact(t.replace(/<pasted_content[\s\S]*?<\/pasted_content>/g, '[paste]').replace(/\s+/g, ' ')), 600)
+  // The host repeats the paste's id on its closing tag.
+  return clip(redact(t.replace(/<pasted_content[\s\S]*?<\/pasted_content[^>]*>/g, '[paste]').replace(/\s+/g, ' ')), 600)
 }
 
 const agoOf = (ms: number) => {

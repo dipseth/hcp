@@ -1474,7 +1474,9 @@ function actionsFor($: Engine): Actions {
         let isOn = false
         await update($, isSuggesting, value => (isOn = !value))
         await saveSuggesting($, isOn)
-        $.ui.toast(isOn ? 'Tab suggestions on, minus the ones that go past what you asked.' : 'Tab suggestions off.')
+        const isVsCode = lastSurface === 'vscode'
+        if (isVsCode) $.ui.toast(isOn ? 'Suggested sessions show as buttons again.' : 'Suggested sessions go to the Parked list.')
+        else $.ui.toast(isOn ? 'Tab suggestions on, minus the ones that go past what you asked.' : 'Tab suggestions off.')
       })(),
     pick: (id, value) =>
       void patchCard($, id, c => {
@@ -2031,6 +2033,7 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   // The prompt box suggests nothing unless the person turned that on. Declined here, it isn't even generated.
+  // VS Code's own suggestions fire neither this nor `prompt.suggest` (seen in 2.1.358): the pane names its setting instead.
   on('ui.offer', { kind: 'suggestion' }, async ($, e, next) => ((await read($, isSuggesting)) ? next(e) : { isShown: false }))
 
   // Turned on, a suggestion still has to stay inside what they asked for. Other plugins' own are theirs.

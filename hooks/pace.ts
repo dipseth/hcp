@@ -31,12 +31,15 @@ export type ScopeInput = { asked: readonly string[]; item: ScopeItem }
 export function scopeFrame(input: ScopeInput): { state: unknown; questions: Record<string, JevQuestion> } {
   const ask = (instructions: string): JevQuestion => ({ type: 'noul', instructions })
 
+  // Landing asked-for work is its last step; without saying so, the judge reads a PR card as a follow-up.
+  const landing = 'Committing, opening a PR for, merging or deploying the work `asked` asks for'
+
   return {
     state: { asked: input.asked, item: input.item },
     questions: {
-      needed: ask('Does the work the person asked for in `asked` need `item` settled before it can be finished?'),
-      extra: ask('Would `item` start work that nothing in `asked` asks for, such as a follow-up, an added feature or an extra improvement?'),
-      menu: ask('Is `item` mainly about what to work on next, rather than about how to do what `asked` asks for?'),
+      needed: ask(`Does the work the person asked for in \`asked\` need \`item\` settled before it can be finished? ${landing} is part of finishing it.`),
+      extra: ask(`Would \`item\` start work that nothing in \`asked\` asks for, such as a follow-up, an added feature or an extra improvement? ${landing} is not extra work, but anything else \`item\` adds to it is.`),
+      menu: ask(`Is \`item\` mainly about what to work on next, rather than about how to do what \`asked\` asks for? ${landing} is not a choice of what to work on next.`),
     },
   }
 }
@@ -83,7 +86,7 @@ export const scopePipeline = definePipeline({
   group: () => 'scope',
   result: [...FITS],
   nodes: {
-    judge: { kind: 'decide', questions: 'hcp-scope', version: '1' },
+    judge: { kind: 'decide', questions: 'hcp-scope', version: '2' },
     gate: {
       kind: 'code',
       role: 'gate',

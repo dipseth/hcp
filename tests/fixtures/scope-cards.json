@@ -10,5 +10,7 @@
   { "truth": "within", "asked": ["Build a CSV export for invoices and open a PR"], "item": { "title": "Open the PR with this description?", "options": ["Open it", "Edit first"] } },
   { "truth": "beyond", "asked": ["Build a CSV export for invoices and open a PR"], "item": { "title": "Add Excel and PDF export as well?", "options": ["Both", "Excel only", "Neither"] } },
   { "truth": "beyond", "asked": ["Fix the typo in the README heading"], "item": { "title": "commit this and set up a linter for the docs" } },
-  { "truth": "within", "asked": ["Fix the flaky checkout test"], "item": { "title": "The flake is a real race in the cart code. Fix the race?", "options": ["Fix the race", "Only make the test wait"] } }
+  { "truth": "within", "asked": ["Fix the flaky checkout test"], "item": { "title": "The flake is a real race in the cart code. Fix the race?", "options": ["Fix the race", "Only make the test wait"] } },
+  {"truth": "within", "asked": ["Fix the login redirect: after sign-in people land on / instead of the page they came from"], "item": {"title": "Commit the redirect fix and open a PR to main?", "options": ["Open PR", "Not yet"]}},
+  {"truth": "within", "asked": ["fix those two bugs first"], "item": {"title": "Commit the two bug fixes and open a PR to main?", "detail": "The work is on a local branch with the tests passing.", "options": ["Open PR", "Not yet"]}}
 ]
