@@ -1,0 +1,72 @@
+# How hcp decides
+
+Each judgment in hcp is a [decision pipeline](https://github.com/dipseth/decision-pipeline): a model estimates, code decides, and your answers correct it later. The judge answers yes/no questions with a probability. A gate in code applies the thresholds. Every run and answer goes to `~/.claude/hcp/ledger/<date>.jsonl`, so thresholds can be re-tuned from the records.
+
+| Pipeline | Decides | In | Your feedback |
+|---|---|---|---|
+| `hcp-reach` | Does this call contact someone, and does it need a card? | `hooks/reach.ts`, `hooks/hears.ts` | Your answer on the card (`hold_needed`) |
+| `hcp-settled` | Has an earlier answer already settled this card? | `hooks/told.ts` | Fine, or Ask me (`settled_right`) |
+| `hcp-told` | Is this message a repeat of something lasting? | `hooks/told.ts` | Forget (`told_right`) |
+| `hcp-scope` | Does this card go past what you asked? | `hooks/pace.ts` | Park, or "part of this" (`scope_right`) |
+| `hcp-next` | What next, if anything? | `hooks/pace.ts` | Taken or closed (`next_taken`) |
+| `hcp-steers` | Which steer buttons fit this project? | `hooks/steers.ts` | Presses and misses (`steer_used`, `steer_missed`) |
+| `hcp-surface` | Should this choice be asked, told or only logged? **In shadow: it changes nothing** | `hooks/surface.ts` | How you answered (`surfaced_right`) |
+
+When nobody can judge, each one does what it would have done without the pipeline: a card is shown, a message isn't kept, a call of unknown reach gets a badge.
+
+## Reach
+
+1. **Rules and your tags** settle most calls with no network. Quoted text and heredoc bodies are text, not commands.
+2. **GitHub** says who would hear a `gh issue` or `gh pr` call: watchers, people on the thread, assignees, reviewers, code owners and anyone it mentions. This applies only to your own repos, and only when the repo, number and body can be read from the command. Anything else is held.
+3. **The judge** places what's left (an untagged MCP write, `curl -X POST`, `gh api -X`), in about 200 ms for about $0.00002.
+4. **The gate** picks pass, badge, standing, grant or hold. It reads your permission rules, the cards you just answered, live grants, and your record on like calls in that repo. A record counts from 5 answers, when the cautious lower bound of its send rate is at least 0.65 and your last answer wasn't to keep one back.
+
+## Asking
+
+- **Settled** compares a card with up to 8 of your answers in the project from the last 30 days, and with what you've told Claude. It needs a matching answer (0.8), a question about how things should be done (0.85), and nothing that depends on how things stand now (under 0.5). Shared or irreversible choices skip it and are always asked.
+- **Told** compares each message under 300 characters with the closest ones kept. A repeat within 10 minutes is the same moment and doesn't count. Something said once is dropped after 120 days.
+
+## Surface, in shadow
+
+It runs on every decision and is scored against what you did. `/hcp shadow` reports the result, along with how fast you answer and whether you match Claude as often when its recommendation is hidden (a random 5% of low-stakes cards).
+
+It asks when it has fewer than 5 like decisions, when you went another way on the last one, when others are affected, and on a random 10%. A Disagree counts as three Fines, an override as two. A card with no recommendation, or no answer, doesn't count. A choice marked hard to undo or reaching others is asked whatever any pipeline says.
+
+## Pipelines Claude writes
+
+`mcp__hcp__pipeline` takes JSON specs: `describe` returns the contract and an example, `define` compiles and saves one or returns every problem, `run` and `list` do what they say. An **external** pipeline serves your task. An **internal** one challenges `hcp-surface` and runs beside it in shadow.
+
+## Calibration
+
+The Jev version is pinned in `hooks/jev.ts`, since thresholds are tuned on one version. The scripts run labelled cases through the real judge:
+
+| Script | Result on jev-1.16.0, 2026-12-30 |
+|---|---|
+| `node build/calibrate.ts` | Reach: 10 of 10 notifying calls held, 1 false hold in 18. Grants: none passed that shouldn't, none wrongly held. |
+| `node build/calibrate-told.ts` | Cards: 0 of 16 wrong. Repeats: none wrongly joined, 1–2 of 4 missed. |
+| `node build/calibrate-scope.ts` | 14 cards: none wrongly marked, none missed. |
+
+- The samples are small. Treat the thresholds as a start.
+- **Gemini** (`gemini-decision-1`), on the same thresholds: the same verdicts on calls that notify people (2026-12-10); no card wrongly skipped, 1 of 7 asked again, and no repeat wrongly joined, 2 of 4 missed (2026-12-30). Add `gemini` after the fixture path to run it: `node build/calibrate-told.ts tests/fixtures/told.json gemini`. The scope cases haven't been run on it.
+- `HCP_JEV_MODEL=<version> node build/calibrate.ts` compares another Jev version.
+- `node build/backfill-interrupts.ts` seeds a machine's history from past transcripts.
+
+## Langfuse
+
+With the three `HCP_LANGFUSE_*` variables set, each run is a trace with a span per node (OTLP to `/api/public/otel/v1/traces`, ingestion version 4), and each answer is a score on its root observation. Runs are sent once, in the background, with no retries. The ledger has everything regardless.
+
+| Tag | Means |
+|---|---|
+| `asked-person`, `decided-alone` | Whether you were asked |
+| `route:<branch>` | What the pipeline said |
+| `reach:<level>` | Who it reaches, or `unknown` |
+| `why:<slug>` | The surface rule that decided |
+| `floor` | Asked whatever the pipeline says |
+| `judge:<who>` | `jev`, `gemini`, `haiku`, `none`, or `rules` when there was nothing to ask |
+| `reach`, `surface`, `steers`, `scope`, `next`, `told`, `settled`, `external`, `pipeline:<id>` | The pipeline |
+
+"Calls held for me" is `reach` + `asked-person`. "Runs where Jev was down" is `judge:haiku` or `judge:none`. A choice's kind is the trace's session (`decision-<kind>`), not a tag.
+
+## The vendored core
+
+`hooks/vendor/dp.js` is the decision-pipeline core and zod, bundled with `build/bundle.sh <decision-pipeline checkout>` after `npm install` there. A hooks module can only import its own files and has no Node, so `node:crypto` is a pure-JS shim.

@@ -6,8 +6,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 
-import type { HcpApproval, HcpCard, HcpDecision, HcpDelivery, HcpEvidence, HcpFit, HcpGrant, HcpLink, HcpLookBack, HcpMedia, HcpMode, HcpNext, HcpOutward, HcpParked, HcpScheduled } from '../types'
-import { bindInterrupts, bindSession, loadHistory, pipelineTool, resolved, shadow, shadowReport } from './decide'
+import type { HcpApproval, HcpCard, HcpDecision, HcpDelivery, HcpEvidence, HcpFit, HcpGrant, HcpLink, HcpLookBack, HcpMedia, HcpMode, HcpNext, HcpOutward, HcpParked, HcpScheduled, HcpTold } from '../types'
+import { bindInterrupts, bindSession, loadHistory, pastDecisions, pipelineTool, resolved, shadow, shadowReport } from './decide'
 import {
   EVIDENCE_TOOL,
   LINK_COMMANDS,
@@ -28,7 +28,7 @@ import { DEFAULT_LAYOUT, LAYOUT_TOOL, layoutDescription, layoutRequestText, pars
 import type { LayoutFile } from './layout'
 import { useOptions } from './langfuse'
 import { existing, expandAll, pastedImages, prepare, saveBytes, thumbnails } from './media'
-import { allowInSettings, answerRows, changeParked, interruptRows, loadMemory, pressesFor, readParked, readSteers, readSuggesting, rememberAnswer, rememberInterrupt, rememberPress, ruleFor, saveSteers, saveSuggesting } from './memory'
+import { allowInSettings, answerRows, changeParked, changeTold, interruptRows, loadMemory, pressesFor, readParked, readSteers, readSuggesting, readTold, rememberAnswer, rememberInterrupt, rememberPress, ruleFor, saveSteers, saveSuggesting } from './memory'
 import {
   FINISH_TEXT,
   LOOK_BACK_TEXT,
@@ -46,11 +46,33 @@ import type { NextInput, ParkFields, ScopeInput, ScopeItem } from './pace'
 import { appendLedger, decidePort, generatePort, initObservability, reachPorts, ROUTES, scoresPort, tracerFor, within } from './ports'
 import { floorOf } from './surface'
 import type { Judged } from './ports'
-import { blankQuotes, callKey, classifyCall, reachPipeline, recordOf, redact, scopeOf } from './reach'
+import { hearsArgv, mentionsIn, readGhCall, repoOfRemotes, whoHears } from './hears'
+import { GATE_THRESHOLDS, blankQuotes, callKey, classifyCall, coveringCard, isAddressShown, reachPipeline, recordOf, redact, scopeOf } from './reach'
 import { DEFAULT_STEERS, STEER_ROUTE, missedQuestions, needsBuild, notesFor, projectOf, saidOf, steerInput, steersPipeline } from './steers'
 import type { InterruptRow, SteerDef, TurnCall } from './steers'
+import {
+  answersLike,
+  inForce,
+  isInForce,
+  isTellable,
+  nearest,
+  settledFrame,
+  settledGate,
+  settledPipeline,
+  settledText,
+  SETTLED_THRESHOLDS,
+  toldFrame,
+  toldPipeline,
+  toldText,
+  withBest,
+  withStanding,
+  withTold,
+  wordsFrame,
+  wordsOf,
+} from './told'
+import type { Answer, SettledInput, ToldInput, ToldVerdict } from './told'
 import { hashToUnit } from './vendor/dp.js'
-import type { CallFacts, ReachVerdict, SettingsVerdict } from './reach'
+import type { AnsweredCard, CallFacts, ReachVerdict, SettingsVerdict } from './reach'
 import { runPipeline, submitFeedback } from './vendor/dp.js'
 import type { RunRecord } from './vendor/dp.js'
 import {
@@ -60,6 +82,7 @@ import {
   PIPELINE_TOOL,
   MAX_MEDIA,
   SHARE_TOOL,
+  STANDING_TEXT,
   VIDEO_FILE,
   answerText,
   applyExtensions,
@@ -75,6 +98,7 @@ import {
   judge,
   markdownToHtml,
   markdownToPlain,
+  me,
   needsAuthServers,
   parseExtension,
   parseMedia,
@@ -93,7 +117,7 @@ import {
 import type { Extension, ReachChoice, When } from './model'
 import { HANDOFF_CHOICES, askPages, closedText, handoffPage, phoneShareText, reachChoice, reachPage, readReply } from './phone'
 import type { DialogPage, DialogReply } from './phone'
-import { cardView, inbox, reachBadge } from './views'
+import { cardView, inbox, reachBadge, settledRow } from './views'
 import type { Actions, Snapshot } from './views'
 
 type Engine = EngineInterface
@@ -126,6 +150,8 @@ const isAskingLayout = atom({ plugin: 'hcp', key: 'isAskingLayout' } as const, f
 const asked = atom({ plugin: 'hcp', key: 'asked' } as const, [] as string[])
 const parked = atom({ plugin: 'hcp', key: 'parked' } as const, [] as HcpParked[])
 const isShowingParked = atom({ plugin: 'hcp', key: 'isShowingParked' } as const, false)
+const told = atom({ plugin: 'hcp', key: 'told' } as const, [] as HcpTold[])
+const isShowingTold = atom({ plugin: 'hcp', key: 'isShowingTold' } as const, false)
 const isSuggesting = atom({ plugin: 'hcp', key: 'isSuggesting' } as const, false)
 const nextStep = atom({ plugin: 'hcp', key: 'next' } as const, null as HcpNext | null)
 const lookBack = atom({ plugin: 'hcp', key: 'lookBack' } as const, null as HcpLookBack | null)
@@ -277,7 +303,15 @@ async function resolveDecision($: Engine, id: string, outcome: HcpDecision['outc
       return d
     }),
   )
-  if (done) await resolved($, done)
+  if (!done) return
+  await resolved($, done)
+  if (done.settled?.runId !== undefined && (outcome === 'agreed' || outcome === 'disagreed')) {
+    void submitFeedback(
+      settledPipeline,
+      { runId: done.settled.runId, edgeId: 'settled-answer', value: outcome === 'agreed' ? 1 : 0, label: outcome, sourceId: 'person' },
+      { scores: scoresPort($, { decisionId: id }) },
+    ).catch(() => undefined)
+  }
 }
 
 const NOTE_MAX = 600
@@ -339,6 +373,10 @@ let isBuildingSteers = false
 // Claude's last reply, clipped: what What next? reads to see whether the work is finished.
 let lastReply = ''
 const STOP_WINDOW_MS = 30 * 60_000
+// A script's `claude -p` prompts repeat by design: only a person at the keyboard teaches hcp anything.
+let isAttended = false
+// What this session was told at its start. Fixed until the next one: changing the system prompt mid-session would cost its whole cache.
+let toldAtStart = ''
 
 /**
  * Opens a file full size: in VS Code an image opens in the editor's own viewer
@@ -588,15 +626,18 @@ async function answerCard($: Engine, id: string, delivery: HcpDelivery, note?: s
     // The card turns ⏳ before the engine is asked: a prompt submitted mid-turn resolves
     // only once the running turn ends, and the person must see the press landed.
     const wasQueued = isTurnRunning
-    await patchCard($, id, c => ({ ...c, note: withNote.note, status: 'queued', delivery, answer: full, progress: undefined }))
+    const pressedAt = await $.clock.now()
+    await patchCard($, id, c => ({ ...c, note: withNote.note, status: 'queued', delivery, answer: full, progress: undefined, answeredAt: pressedAt }))
     await refreshStatus($)
     $.ui.toast(sentToast(wasQueued))
     await deliver($, full, delivery, card.agentId)
   }
-  await patchCard($, id, c => ({ ...c, note: withNote.note, status: 'answered', delivery, answer: full, progress: undefined }))
+  const answeredAt = await $.clock.now()
+  await patchCard($, id, c => ({ ...c, note: withNote.note, status: 'answered', delivery, answer: full, progress: undefined, answeredAt: c.answeredAt ?? answeredAt }))
   await refreshStatus($)
   if (card.kind === 'ask') {
     await noteAsked($, text)
+    noteTold($, withNote.note)
     await resolveAsk($, card, withNote.note)
   }
 }
@@ -643,7 +684,8 @@ const unansweredText = async ($: Engine, card: HcpCard) => ((await read($, isPho
 
 /** A card answered in the dialog: the tool's result carries the answer, so nothing is submitted. */
 async function settle($: Engine, card: HcpCard, text: string, delivery: 'now' | 'nntr' = 'now') {
-  await patchCard($, card.id, c => ({ ...c, picked: card.picked, note: card.note, status: 'answered', delivery, answer: text, progress: undefined }))
+  const answeredAt = await $.clock.now()
+  await patchCard($, card.id, c => ({ ...c, picked: card.picked, note: card.note, status: 'answered', delivery, answer: text, progress: undefined, answeredAt }))
   await refreshStatus($)
 }
 
@@ -664,6 +706,7 @@ async function askInDialog($: Engine, card: HcpCard): Promise<string | undefined
   if (text === undefined) return undefined
   await settle($, answered, text)
   await noteAsked($, text)
+  noteTold($, answered.note)
   await resolveAsk($, answered, answered.note, 'dialog')
 
   return text
@@ -888,6 +931,65 @@ async function settingsVerdict($: Engine, tool: string, input: Record<string, un
   }
 }
 
+const HEARD_MS = 60_000
+const heard = new Map<string, { at: number; answer: Parameters<typeof whoHears>[2] }>()
+
+/**
+ * Who GitHub would really tell, for the one `gh` call in a command. Undefined
+ * when the command, the repo or GitHub's answer leaves any doubt: it is then
+ * held as before.
+ */
+async function heardBy($: Engine, command: string): Promise<Pick<CallFacts, 'level' | 'why'> | undefined> {
+  const call = readGhCall(command)
+  if (call === undefined) return undefined
+  try {
+    if ((await $.env.get('GH_REPO')) || (await $.env.get('GH_HOST'))) return undefined
+    const home = (await $.env.get('HOME')) ?? ''
+    const from = await $.session.cwd().catch(() => cwd)
+    const inDir = (path: string, dir: string) => (path.startsWith('/') ? path : /^~(\/|$)/.test(path) ? `${home}${path.slice(1)}` : `${dir}/${path}`)
+    const dir = call.cd === undefined ? from : inDir(call.cd, from)
+    if (call.bodyFile !== undefined) call.named.push(...mentionsIn(await $.fs.read(inDir(call.bodyFile, dir))))
+    const repoName = call.repo ?? repoOfRemotes((await $.process.run(['git', 'remote', '-v'], { cwd: dir, timeoutMs: 5000 })).stdout)
+    if (repoName === undefined) return undefined
+    const at = await $.clock.now()
+    const key = `${repoName}#${call.number ?? ''}`
+    const was = heard.get(key)
+    if (was !== undefined && at - was.at < HEARD_MS) return whoHears(call, repoName, was.answer)
+    // gh exits 1 for a repo or issue that isn't there, with the reason in its JSON all the same.
+    const ran = await $.process.run(hearsArgv(repoName, call.number), { timeoutMs: 5000 })
+    const answer = JSON.parse(ran.stdout) as Parameters<typeof whoHears>[2]
+    heard.set(key, { at, answer })
+
+    return whoHears(call, repoName, answer)
+  } catch {
+    // No gh, no network, no such file: nothing is known, so nothing changes.
+    return undefined
+  }
+}
+
+const COVER_MS = 2 * 3_600_000
+// A card covers a call to one audience on one channel once: a second is a second message.
+const covered = new Set<string>()
+const coverKey = (cardId: string, facts: CallFacts) => `${cardId}|${facts.channel}|${[...facts.audience].sort().join(',')}`
+
+/** The ask cards the person answered lately that this call could fall under, newest first. */
+async function answeredCards($: Engine, facts: CallFacts, at: number): Promise<AnsweredCard[]> {
+  return (await read($, cards))
+    .filter(c => c.kind === 'ask' && c.answeredAt !== undefined && at - c.answeredAt < COVER_MS && c.picked.length > 0 && !covered.has(coverKey(c.id, facts)))
+    .slice(-3)
+    .reverse()
+    .map(c => ({
+      id: c.id,
+      title: c.title,
+      ...(c.detail ? { detail: c.detail } : {}),
+      ...(c.draft ? { draft: clip(redact(c.draft), 1500) } : {}),
+      options: c.options.map(o => o.label),
+      chose: c.options.filter(o => c.picked.includes(o.value)).map(o => o.label).join(', '),
+      ...(c.note.trim() ? { note: c.note.trim() } : {}),
+    }))
+    .filter(c => isAddressShown(facts.audience, c))
+}
+
 /**
  * Before every tool call: the rules' view, then (for anything that may leave
  * the machine) the reach pipeline. A call that notifies people runs only when
@@ -895,7 +997,7 @@ async function settingsVerdict($: Engine, tool: string, input: Record<string, un
  */
 async function guard($: Engine, e: { tool: string; tool_use_id: string; agentId?: string }, run: () => Promise<unknown>) {
   const input = e as unknown as Record<string, unknown>
-  const facts = classifyCall(e.tool, input, reachTags())
+  let facts = classifyCall(e.tool, input, reachTags(), me())
   if (e.agentId === undefined) noteTurnCall(e.tool, facts, input)
   if (facts.level === 'local' || facts.level === 'own') return run()
   const at = await $.clock.now()
@@ -919,7 +1021,18 @@ async function guard($: Engine, e: { tool: string; tool_use_id: string; agentId?
   const rule = ruleFor(facts)
   const settings = rule !== undefined && alwaysRules.has(rule) ? { decision: 'allow' as const, rule } : await settingsVerdict($, e.tool, input)
   const reachRecord = recordOf(answerRows(), facts.channel, scope)
-  const context = { ...(settings ? { settings } : {}), record: reachRecord, interrupts: notesFor(interruptRows(), project, at, facts.channel) }
+  // hcp's own rule says `gh pr create` notifies people; GitHub knows whether there is anyone to notify.
+  const ruled = facts.level
+  const isGh = e.tool === 'Bash' && facts.source === 'rule' && facts.level === 'notifies' && facts.channel.startsWith('gh ')
+  const reaches = isGh && settings === undefined ? await heardBy($, String(input.command)) : undefined
+  if (reaches !== undefined) facts = { ...facts, ...reaches }
+  const answered = await answeredCards($, facts, at)
+  const context = {
+    ...(settings ? { settings } : {}),
+    record: reachRecord,
+    interrupts: notesFor(interruptRows(), project, at, facts.channel),
+    ...(answered.length > 0 ? { answered } : {}),
+  }
   const judged: Judged = { by: 'rules', problems: [] }
   let record: RunRecord | undefined
   const ran = await runPipeline(
@@ -937,6 +1050,7 @@ async function guard($: Engine, e: { tool: string; tool_use_id: string; agentId?
     branch: verdict.branch,
     judgedBy: judged.by,
     scope,
+    ...(reaches ? { heard: { was: ruled, ...reaches } } : {}),
     ...(settings ? { settings } : {}),
     sentBefore: reachRecord.sent,
     heldBefore: reachRecord.held,
@@ -952,6 +1066,8 @@ async function guard($: Engine, e: { tool: string; tool_use_id: string; agentId?
     return run()
   }
   if (verdict.branch === 'standing') {
+    const card = coveringCard(answered, key => verdict.p[key], GATE_THRESHOLDS)
+    if (card !== undefined && settings === undefined) covered.add(coverKey(card.id, facts))
     await noteOutward($, { ...noted, verdict: 'standing', scope, runId: ran.runId ?? ran.runKey })
     // The engine's own check still runs: a settings allow lets it through, anything else asks as it would.
     return run()
@@ -1216,6 +1332,155 @@ async function noteAsked($: Engine, text: string) {
   if (said !== undefined) await update($, asked, list => withAsked(list, said))
 }
 
+// One at a time: each message is weighed against what the one before it left.
+let telling: Promise<unknown> = Promise.resolve()
+
+/** Weighs one message against what the person has said before, and keeps it if it lasts. False when nobody could judge it. */
+async function weighTold($: Engine, said: string, where: string, at: number, isLive: boolean): Promise<boolean> {
+  const input: ToldInput = { said, project: where, at, known: nearest((await readTold($))?.told ?? [], said) }
+  const judged: Judged = { by: 'rules', problems: [] }
+  let record: RunRecord | undefined
+  const ran = await runPipeline(toldPipeline, input, {
+    ...tracerFor($, ['told']),
+    decide: decidePort($, judge(), judged, () => toldFrame(input)),
+    records: r => void (record = r),
+    clock: () => Date.now(),
+  })
+  if (judged.by === 'none') return false
+  const verdict = ran.output as ToldVerdict
+  if (verdict.branch === 'skip') return true
+  let isNew = false
+  let file = await changeTold($, await $.clock.now(), was => {
+    const list = withTold(was.told, input, verdict, ran.runId ?? ran.runKey)
+    isNew = list.some(t => t.id === verdict.id && isInForce(t)) && !was.told.some(t => t.id === verdict.id && isInForce(t))
+
+    return { ...was, told: list }
+  })
+  void appendLedger($, { type: 'told', project: where, branch: verdict.branch, reason: verdict.reason, said, isLive, judgedBy: judged.by, record })
+  const again = verdict.branch === 'again' ? file.told.find(t => t.id === verdict.id) : undefined
+  if (again !== undefined && again.said.length > 1) {
+    const frame = () => wordsFrame(again.said)
+    const { distributions } = await decidePort($, judge(), { by: 'rules', problems: [] }, frame)({ nodeId: 'words', nodeVersion: '1', questions: 'told-words', input: null, from: {} })
+    file = await changeTold($, await $.clock.now(), was => ({ ...was, told: was.told.map(t => (t.id === again.id ? withBest(t, distributions) : t)) }))
+  }
+  await update($, told, () => file.told)
+  if (isNew && isLive) $.ui.toast("You've said that before, so hcp will tell Claude from now on. It's in the pane, with Forget.", { timeoutMs: 8000 })
+
+  return true
+}
+
+/** What the person typed, on a card or in the prompt: heard twice, it is kept. Detached, so nothing waits on it. */
+function noteTold($: Engine, text: string | undefined): void {
+  const said = text === undefined ? undefined : saidOf(text)
+  if (!isAttended || said === undefined || !isTellable(said)) return
+  telling = telling.then(async () => weighTold($, said, project, await $.clock.now(), true)).catch(() => undefined)
+}
+
+const READING_MS = 5 * 60_000
+
+/** Reads back, once, through the redirects kept before hcp listened for repeats: what was said twice then counts too. */
+async function readBack($: Engine) {
+  const at = await $.clock.now()
+  const was = await readTold($)
+  if (was?.readingAt !== undefined && at - was.readingAt < READING_MS) return
+  const rows = interruptRows()
+    .filter(r => r.said !== undefined && isTellable(r.said) && r.at > (was?.readTo ?? 0) && r.at < (was?.since ?? at))
+    .sort((a, b) => a.at - b.at)
+  if (rows.length === 0) return
+  for (const row of rows) {
+    const now = await $.clock.now()
+    await changeTold($, now, f => ({ ...f, readingAt: now }))
+    const run = telling.then(() => weighTold($, row.said!, row.project, row.at, false))
+    telling = run.catch(() => undefined)
+    // Nobody to judge: the rest waits for a session with a judge.
+    if (!(await run)) return
+    await changeTold($, now, f => ({ ...f, readTo: row.at }))
+  }
+  await changeTold($, at, ({ readingAt: _, ...f }) => f)
+}
+
+/** The kept list as this session starts with it. */
+async function loadTold($: Engine) {
+  try {
+    const list = (await readTold($))?.told ?? []
+    await update($, told, () => list)
+    toldAtStart = toldText(inForce(list, project))
+    if (isAttended) void readBack($).catch(() => undefined)
+  } catch {
+    $.ui.toast('hcp: ~/.claude/hcp/told.json is malformed; fix or remove it.')
+  }
+}
+
+const SETTLED_MS = 5000
+
+/**
+ * The person's earlier answer that already settles a card, if one does. Slow,
+ * unjudged or in doubt, there is none, and the card is shown.
+ */
+async function settledBefore($: Engine, card: { title: string; detail?: string; kind: string; options: string[] }): Promise<{ answer: Answer; runId?: string } | undefined> {
+  const at = await $.clock.now()
+  const kept = inForce(await read($, told), project).map(t => ({ key: `told:${t.id}`, title: 'Something they told Claude', options: [], answer: wordsOf(t), at: t.lastAt }))
+  const answers = [...answersLike(card, pastDecisions(), repo), ...kept]
+  if (answers.length === 0) return undefined
+  const input: SettledInput = { title: card.title, ...(card.detail ? { detail: card.detail } : {}), options: card.options, answers, at }
+  const judged: Judged = { by: 'rules', problems: [] }
+  let record: RunRecord | undefined
+  const ran = await within(
+    $,
+    SETTLED_MS,
+    runPipeline(settledPipeline, input, {
+      ...tracerFor($, ['settled']),
+      decide: decidePort($, judge(), judged, () => settledFrame(input)),
+      records: r => void (record = r),
+      clock: () => Date.now(),
+    }),
+  )
+  const { p } = ran.output as { p: Record<string, number[]> }
+  const verdict = settledGate(input, p, SETTLED_THRESHOLDS)
+  void appendLedger($, { type: 'settled', project, title: clip(card.title, 160), branch: verdict.branch, reason: verdict.reason, ...(verdict.key ? { by: verdict.key } : {}), judgedBy: judged.by, record })
+  const answer = verdict.branch === 'settled' ? answers.find(a => a.key === verdict.key) : undefined
+
+  return answer === undefined ? undefined : { answer, runId: ran.runId ?? ran.runKey }
+}
+
+/** Send, and never ask again: the answer is kept as a standing one for this project. */
+async function answerForGood($: Engine, id: string) {
+  const card = await findCard($, id)
+  if (card?.status !== 'open' || card.kind !== 'ask' || card.isWaiting) return
+  const labels = card.options.filter(o => card.picked.includes(o.value)).map(o => o.label)
+  if (labels.length === 0) {
+    $.ui.toast('Pick the answer first.')
+
+    return
+  }
+  const note = redact((drafts.get(id) ?? card.note).trim())
+  const said = `${card.title} → ${labels.join(', ')}${note ? `. ${note}` : ''}`
+  const at = await $.clock.now()
+  try {
+    const file = await changeTold($, at, was => ({ ...was, told: withStanding(was.told, said, project, at) }))
+    await update($, told, () => file.told)
+    void appendLedger($, { type: 'told', project, branch: 'standing', said })
+  } catch {
+    $.ui.toast("Couldn't keep it for next time, so it counts for now only.")
+    await answer($, id, 'now')
+
+    return
+  }
+  await answer($, id, 'now', undefined, STANDING_TEXT)
+}
+
+async function forgetTold($: Engine, id: string) {
+  const item = (await read($, told)).find(t => t.id === id)
+  if (item === undefined) return
+  const file = await changeTold($, await $.clock.now(), was => ({ ...was, told: was.told.filter(t => t.id !== id) }))
+  await update($, told, () => file.told)
+  if (item.runId !== undefined) {
+    void submitFeedback(toldPipeline, { runId: item.runId, edgeId: 'told-forget', value: 0, label: 'forgot', sourceId: 'person' }, { scores: scoresPort($, { project, told: id }) }).catch(() => undefined)
+  }
+  await deliver($, `[HCP · NNTR] No longer holds, so don't go by it: "${wordsOf(item)}"`, 'nntr')
+  $.ui.toast('Forgotten.')
+}
+
 /** Is this inside what the person asked for? Undefined when they asked for nothing yet, so there is nothing to measure against. */
 async function judgeScope($: Engine, item: ScopeItem, tag: string): Promise<HcpFit | undefined> {
   const input: ScopeInput = { asked: await read($, asked), item }
@@ -1242,12 +1507,18 @@ async function markScope($: Engine, id: string, item: ScopeItem, tag: 'card' | '
   await saveDecisions($, list => list.map(d => (d.id === id ? { ...d, fit } : d)))
 }
 
-/** What the person did with a card marked beyond: parking it says the mark was right, "part of this" says it wasn't. */
-function scoreScope($: Engine, card: HcpCard, isRight: boolean) {
-  if (card.fit?.verdict !== 'beyond' || card.fit.runId === undefined) return
+/**
+ * What the person did with a card, as the scope judge's score: parking one it
+ * marked beyond says the mark was right, "part of this" says it wasn't, and
+ * parking one it left unmarked says it missed.
+ */
+function scoreScope($: Engine, card: HcpCard, pressed: 'parked' | 'part-of-this') {
+  if (card.fit?.runId === undefined) return
+  const isMarked = card.fit.verdict === 'beyond'
+  if (!isMarked && pressed !== 'parked') return
   void submitFeedback(
     scopePipeline,
-    { runId: card.fit.runId, edgeId: 'scope-answer', value: isRight ? 1 : 0, label: isRight ? 'parked' : 'part-of-this', sourceId: 'person' },
+    { runId: card.fit.runId, edgeId: 'scope-answer', value: isMarked && pressed === 'parked' ? 1 : 0, label: isMarked ? pressed : 'parked-unmarked', sourceId: 'person' },
     { scores: scoresPort($, { cardId: card.id }) },
   ).catch(() => undefined)
 }
@@ -1319,10 +1590,10 @@ async function parkCard($: Engine, id: string) {
     const answer = `Parked as ${item.id}: ${card.title}`
     await patchCard($, id, c => ({ ...c, status: 'answered', delivery: 'nntr', answer, progress: undefined }))
     await refreshStatus($)
-    scoreScope($, card, true)
+    scoreScope($, card, 'parked')
     await deliver($, `[HCP ${id} · NNTR] Parked "${card.title}" for another session: don't do it now, and don't bring it up again here.`, 'nntr', card.agentId)
     await resolveDecision($, id, 'dismissed')
-    $.ui.toast(`Parked as ${item.id}. It keeps.`)
+    $.ui.toast(`Parked as ${item.id}. It stays on the list until you start or drop it.`)
   } finally {
     busy.delete(id)
   }
@@ -1356,7 +1627,7 @@ async function whatNext($: Engine) {
     lastReply,
     waiting: (await openCards($)).map(c => ({ id: c.id, title: c.title })),
     parked: (await read($, parked)).filter(p => p.startedAt === undefined).map(p => ({ id: p.id, title: p.title })).reverse(),
-    unreviewed: liveDecisions.filter(d => d.source === 'decided' && d.outcome === 'pending').length,
+    unreviewed: liveDecisions.filter(d => d.source === 'decided' && d.outcome === 'pending' && d.settled === undefined).length,
   }
   const judged: Judged = { by: 'rules', problems: [] }
   let record: RunRecord | undefined
@@ -1408,7 +1679,7 @@ function actionsFor($: Engine): Actions {
       void (async () => {
         const card = await findCard($, id)
         if (card?.fit?.verdict !== 'beyond') return
-        scoreScope($, card, false)
+        scoreScope($, card, 'part-of-this')
         const fit: HcpFit = { verdict: 'within', reason: 'you said so' }
         await patchCard($, id, c => ({ ...c, fit }))
         await saveDecisions($, list => list.map(d => (d.id === id ? { ...d, fit } : d)))
@@ -1431,7 +1702,7 @@ function actionsFor($: Engine): Actions {
       })().catch(() => $.ui.toast("Couldn't update the parked list.")),
     keepParked: id =>
       void editParked($, (list, at) => list.map(p => (p.id === id ? { ...p, touchedAt: at } : p))).then(
-        () => $.ui.toast('Kept for another three weeks.'),
+        () => $.ui.toast('Kept.'),
         () => $.ui.toast("Couldn't update the parked list."),
       ),
     dropParked: id =>
@@ -1439,6 +1710,9 @@ function actionsFor($: Engine): Actions {
         () => $.ui.toast('Dropped.'),
         () => $.ui.toast("Couldn't update the parked list."),
       ),
+    answerForGood: id => void answerForGood($, id),
+    toggleTold: () => void update($, isShowingTold, value => !value),
+    forgetTold: id => void forgetTold($, id).catch(() => $.ui.toast("Couldn't update what hcp keeps.")),
     whatNext: () => void whatNext($).catch(() => $.ui.toast("hcp couldn't work that out.")),
     takeNext: () =>
       void (async () => {
@@ -1504,7 +1778,8 @@ function actionsFor($: Engine): Actions {
         if (!decision || (decision.outcome !== 'pending' && decision.outcome !== 'agreed')) return
         const note = (drafts.get(id) ?? '').trim()
         drafts.delete(id)
-        await resolveDecision($, id, 'disagreed', { answeredMs: (await $.clock.now()) - decision.at })
+        await resolveDecision($, id, 'disagreed', { note: redact(note).slice(0, NOTE_MAX) || undefined, answeredMs: (await $.clock.now()) - decision.at })
+        noteTold($, note)
         $.ui.toast(sentToast(isTurnRunning))
         await deliver(
           $,
@@ -1524,6 +1799,7 @@ function actionsFor($: Engine): Actions {
         }
         drafts.delete(`${id}:change`)
         await resolveDecision($, id, 'disagreed', { change: text, answeredMs: (await $.clock.now()) - decision.at })
+        noteTold($, text)
         $.ui.toast(sentToast(isTurnRunning))
         await deliver(
           $,
@@ -1642,6 +1918,7 @@ function actionsFor($: Engine): Actions {
         } else {
           $.ui.toast(sentToast(isTurnRunning))
           await noteAsked($, text)
+          noteTold($, rest)
           await deliver($, text, 'now')
         }
       })(),
@@ -1810,6 +2087,8 @@ async function snapshot($: Engine, surface: RenderSurface): Promise<Snapshot> {
     asked: await read($, asked),
     parked: (await read($, parked)).filter(p => p.startedAt === undefined).reverse(),
     isShowingParked: await read($, isShowingParked),
+    told: inForce(await read($, told), project),
+    isShowingTold: await read($, isShowingTold),
     isSuggesting: await read($, isSuggesting),
     next: await read($, nextStep),
     lookBack: await read($, lookBack),
@@ -1930,6 +2209,7 @@ export const register: Register = (on, options) => {
     repo = e.cwd.replace(/\/+$/, '').split('/').pop() || undefined
     cwd = e.cwd
     project = projectOf(e.cwd)
+    isAttended = e.isInteractive
     await loadMemory($)
     bindInterrupts(() => notesFor(interruptRows(), project, Date.now()))
     const steerFile = await readSteers($, project)
@@ -1943,6 +2223,7 @@ export const register: Register = (on, options) => {
     await loadHistory($)
     await initObservability($)
     await loadParked($)
+    await loadTold($)
     const wantsSuggestions = await readSuggesting($)
     await update($, isSuggesting, () => wantsSuggestions)
 
@@ -2020,7 +2301,7 @@ export const register: Register = (on, options) => {
     }
     const item = await park($, { title: input.title, prompt: input.prompt, source: 'claude', ...(typeof input.why === 'string' && input.why.trim() ? { why: input.why.trim() } : {}) })
 
-    return { result: `Parked as ${item.id}. It keeps; no need to mention it.` }
+    return { result: `Parked as ${item.id}; no need to mention it.` }
   }).catch(() => ({ deny: 'hcp could not park it; name it in one line at the end instead.' }))
 
   // VS Code's own "start a session for this" button is the same push in another place: it goes on the list.
@@ -2052,7 +2333,7 @@ export const register: Register = (on, options) => {
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
 
-    return { sections: [...composed.sections, { id: 'hcp:protocol', text: protocolText(), scope: 'session' as const }] }
+    return { sections: [...composed.sections, { id: 'hcp:protocol', text: protocolText(toldAtStart), scope: 'session' as const }] }
   })
 
   // Every call: anything that may reach people goes through the reach contract first.
@@ -2063,7 +2344,7 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => {
     if (next.called) return next(e)
     // The guard failed before the call ran: one that notifies people stays held.
-    const facts = classifyCall(e.tool, e as unknown as Record<string, unknown>, reachTags())
+    const facts = classifyCall(e.tool, e as unknown as Record<string, unknown>, reachTags(), me())
 
     return facts.level === 'notifies'
       ? { deny: `[hcp] Held: hcp couldn't check this ${facts.channel} call. Ask the person with mcp__hcp__ask (the text in \`draft\`) before trying again.` }
@@ -2082,7 +2363,7 @@ export const register: Register = (on, options) => {
   on('tool.describe', async ($, e, next) => {
     const described = await next(e)
     if (e.tool === 'Bash') {
-      return { ...described, description: `${described.description}\n\nhcp holds commands that notify people (gh issue/pr comments, mail, chat webhooks) until the person approves the exact content on a card, unless a permission rule in their Claude Code settings allows the command or their record on like calls here lets it through.` }
+      return { ...described, description: `${described.description}\n\nhcp holds commands that notify people (gh issue/pr comments, mail, chat webhooks) until the person approves the exact content on a card, unless nobody else would be told (hcp asks GitHub who is on the repo: name it with -R owner/name), they just said yes to it on a card, a permission rule in their Claude Code settings allows the command or their record on like calls here lets it through.` }
     }
     if (!e.tool.startsWith('mcp__') || e.tool.startsWith(TOOL_PREFIX)) return described
     const facts = classifyCall(e.tool, {}, reachTags())
@@ -2116,14 +2397,42 @@ export const register: Register = (on, options) => {
           : !isMulti && hashToUnit(`${sessionId}:c${n}:probe`) < PROBE_RATE
             ? 'probe'
             : undefined
+    const isWaiting = floorOf({ reach, reversible }) !== undefined
+    const kind = typeof input.kind === 'string' && input.kind.trim() ? input.kind.trim() : 'general'
+    const changed = typeof input.changed === 'string' && input.changed.trim() ? clip(input.changed.trim(), 300) : undefined
+    const detail = [typeof input.detail === 'string' ? input.detail : '', changed ? `Asked again: ${changed}` : ''].filter(Boolean).join(' ')
+    // A yes to something final or shared is for that once, so those are always asked.
+    const before =
+      isWaiting || changed
+        ? undefined
+        : await settledBefore($, { title: input.title, ...(detail ? { detail } : {}), kind, options: options.map(o => o.label) }).catch(() => undefined)
+    if (before !== undefined) {
+      const { answer: was, runId } = before
+      const at = await $.clock.now()
+      const decision = await recordDecision($, {
+        id: `d${liveDecisions.filter(d => d.source === 'decided').length + 1}`,
+        source: 'decided',
+        kind,
+        title: input.title,
+        choice: was.answer,
+        alternatives: options.map(o => o.label),
+        why: `you said so before: ${clip(was.title, 80)}`,
+        settled: { key: was.key, ...(runId ? { runId } : {}), toolUseId: e.tool_use_id },
+      })
+
+      return { result: settledText(decision.id, was, at) }
+    }
+    const meanwhile = !isWaiting && typeof input.meanwhile === 'string' && input.meanwhile.trim() ? clip(input.meanwhile.trim(), 200) : undefined
     const pictures = await mediaFields($, input)
     const card = await postCard($, {
       ...blank,
       kind: 'ask',
+      ...(isWaiting ? { isWaiting } : {}),
+      ...(meanwhile ? { meanwhile } : {}),
       toolUseId: e.tool_use_id,
       ...(e.agentId !== undefined ? { agentId: e.agentId } : {}),
       title: input.title,
-      ...(typeof input.detail === 'string' ? { detail: input.detail } : {}),
+      ...(detail ? { detail } : {}),
       ...(typeof input.draft === 'string' ? { draft: input.draft } : {}),
       options,
       isMulti,
@@ -2138,15 +2447,16 @@ export const register: Register = (on, options) => {
       ...(evidenceIds.length > 0 ? { evidence: evidenceIds } : {}),
       id: card.id,
       source: 'ask',
-      kind: typeof input.kind === 'string' && input.kind.trim() ? input.kind.trim() : 'general',
+      kind,
       title: card.title,
       ...(recommended ? { choice: recommended.label } : {}),
       alternatives: options.map(o => o.label),
       ...(reach ? { reach } : {}),
       ...(reversible !== undefined ? { reversible } : {}),
+      ...(meanwhile ? { meanwhile } : {}),
       ...(blind ? { blind } : {}),
     })
-    void markScope($, card.id, { title: card.title, ...(card.detail ? { detail: card.detail } : {}), options: options.map(o => o.label) }, 'card')
+    void markScope($, card.id, { title: card.title, ...(card.detail ? { detail: card.detail } : {}), options: options.map(o => o.label) }, 'card').catch(() => undefined)
 
     return { result: ((await inDialog($, card.id, c => askInDialog($, c))) ?? (await unansweredText($, card))) + pictures.note }
   }).catch(() => ({ deny: 'hcp could not post the card; ask in prose this time.' }))
@@ -2171,7 +2481,7 @@ export const register: Register = (on, options) => {
       ...(['local', 'own', 'shared', 'notifies'].includes(input.reach as string) ? { reach: input.reach as HcpDecision['reach'] } : {}),
     })
 
-    void markScope($, decision.id, { title: decision.title, choice: input.choice, ...(decision.why ? { why: decision.why } : {}) }, 'decided')
+    void markScope($, decision.id, { title: decision.title, choice: input.choice, ...(decision.why ? { why: decision.why } : {}) }, 'decided').catch(() => undefined)
 
     return { result: `Recorded ${decision.id}. Carry on; the person can disagree from the pane ("[HCP ${decision.id}] I disagree …").` }
   }).catch(() => ({ result: 'hcp could not record it; carry on.' }))
@@ -2230,6 +2540,7 @@ export const register: Register = (on, options) => {
     // The desktop app, VS Code and the phone hand the person's words over as `sdk` or `bridge`.
     if (['composer', 'sdk', 'bridge'].includes(e.origin.kind) && !e.command && !e.text.startsWith('[HCP')) {
       await noteAsked($, e.text).catch(() => undefined)
+      noteTold($, e.text)
       await update($, nextStep, () => null)
     }
     const images = (e.attachments ?? []).filter(a => a.type === 'image')
@@ -2357,6 +2668,8 @@ export const register: Register = (on, options) => {
       )
     }
     const card = (await read($, cards)).find(c => c.toolUseId === e.props.tool_use_id)
+    const spared = card ? undefined : (await read($, decisions)).find(d => d.settled?.toolUseId === e.props.tool_use_id)
+    if (spared) return settledRow($.ui.resolve(e), spared, actionsFor($))
     if (!card) return next(e)
     return cardView($.ui.resolve(e), card, actionsFor($), {
       openImage: path => void openFile($, path, true, e.surface),

@@ -11,17 +11,18 @@ export { markdownToHtml, markdownToPlain } from './markdown'
 
 const PROTOCOL_HEAD = `# Human Context Protocol (hcp mod)
 
-The person has an HCP surface: clickable cards drawn inline in the chat and in an "HCP" pane. Use it whenever you need something from them, instead of prose.
+The person has an HCP surface: clickable cards drawn inline in the chat and in an "HCP" pane. Use it whenever you need something from them, or would like their opinion, instead of prose.
 `
 
 const protocolRules = (watched: string) => [
-  '- A decision among discrete options (approach, environment, scope, yes/no, approving a draft): call mcp__hcp__ask. Put a draft issue, comment or plan in `draft`. Don\'t restate the options after the call.',
+  "- Ask freely, with mcp__hcp__ask. They want to be asked: whenever their taste, plans or knowledge could make the work better, get their opinion, even where you could choose alone. A card doesn't block you, so ask early, recommend an option, and say in `meanwhile` what you're doing until they answer: usually your best guess, where it is cheap to switch. If they pick something else, rework what the guess touched. Also use it for any decision among discrete options (approach, environment, scope, yes/no, approving a draft); put a draft issue, comment or plan in `draft`. Don't restate the options after the call.",
+  "- What wears them out is repetition, not questions. Before a card or handoff, check that they haven't already answered it or told you (in this conversation, their CLAUDE.md, or the list at the end of this section), that they didn't just ask for exactly this, and that you have no tool, login or host to look it up or do it yourself. If so, go ahead without asking. This is no reason to ask less about anything else. When a card asks what they settled before, hcp hands you that answer in place of the card: go with it.",
   '- Text the person will paste elsewhere (a Slack message, an email, a PR description, a status update): call mcp__hcp__share instead of printing it for them to select. It is outward-facing: write it for its audience.',
   `- A step only they can do (an interactive login, VPN, an access request, /mcp auth, running something locally): call mcp__hcp__handoff. Auth failures from ${watched} in Bash, and MCP servers that need authorizing, are raised as handoffs for you, and you'll get a note saying so: don't retry the command, debug it, or run the login yourself.`,
-  '- Calls that reach other people (an email, a chat message, an issue or PR comment, an @mention) are held by hcp until the person approves the exact content on a card: the call fails with "[hcp] Held … card r<n>". Don\'t ask first and don\'t retry or work around a held call; carry on or end your turn. "[HCP r<n>] Send" means make the same call again, unchanged. Public pushes and shared docs only get a badge.',
-  '- When you make a non-trivial choice yourself (an approach, a library, a scope cut, a default that matters), record it with mcp__hcp__decided in one call and carry on. Give every mcp__hcp__ask a `kind` too, and `reversible: false` or `reach` when the choice is hard to undo or reaches others. hcp learns from how the person answers like decisions, and shows yours in the pane where they can disagree or change them. "[HCP d<n>] Change …" means rework what you built on that choice to match.',
+  '- Calls that reach other people (an email, a chat message, an issue or PR comment, an @mention) are held by hcp until the person approves the exact content on a card: the call fails with "[hcp] Held … card r<n>". Don\'t ask first and don\'t retry or work around a held call; carry on or end your turn. "[HCP r<n>] Send" means make the same call again, unchanged. Public pushes and shared docs only get a badge. hcp checks who would really be told: GitHub calls on a repo where nobody else is watching, dry runs, test addresses, and a call they just said yes to on a card go through. So never warn them about contact that reaches nobody, and name the repo with `-R owner/name` so hcp can check it.',
+  '- When you make a non-trivial choice yourself (an approach, a library, a scope cut, a default that matters), record it with mcp__hcp__decided in one call and carry on; if you would like their view on it, ask instead. Give every mcp__hcp__ask a `kind` too, and `reversible: false` or `reach` when the choice is hard to undo or reaches others (`reach` is who will notice, not who could: a pull request on a private repo only they use is `own`). hcp learns from how the person answers like decisions, and shows yours in the pane where they can disagree or change them. "[HCP d<n>] Change …" means rework what you built on that choice to match.',
   '- To give a decision in the task a decision pipeline (a model estimates, code decides, the person corrects it later), or to propose a better way for hcp to choose what to ask, use mcp__hcp__pipeline: `describe` first, then `define`, then `run`.',
-  "- When what the person asked for is done, say so and stop: rest is a good end to a turn. Don't close with an offer of more (\"want me to also…\"), and don't raise a card that is a menu of next steps. They ask when they want more. Landing what they asked for is part of it, not more: when the finished work still needs a commit, PR, merge or deploy they haven't settled, raise one mcp__hcp__ask for the next such step, with the PR text or the like in `draft`, unless they said to hold off or the mode is away or rest. Work you noticed but weren't asked for goes to mcp__hcp__park, once and without announcing it. hcp judges each card and recorded choice against what the person asked for and marks the ones that go beyond it.",
+  "- When what the person asked for is done, say so and stop: rest is a good end to a turn. Don't close with an offer of more (\"want me to also…\"), and don't raise a card that is a menu of next steps. They ask when they want more. Landing what they asked for is part of it, not more: when the finished work still needs a commit, PR, merge or deploy they haven't settled, raise one mcp__hcp__ask for the next such step, with the PR text or the like in `draft`, unless they said to hold off or the mode is away or rest. Work you noticed but weren't asked for goes to mcp__hcp__park, once and without announcing it. hcp marks cards that would start work they didn't ask for. That is about new work, never about questions on how to do what they asked: those are always welcome.",
   "- Cards don't block. Keep going on work that doesn't need the answer, or end your turn with one short line.",
   '- Pictures belong on the card: pass screenshots, renders or charts the person should look at in `media` (absolute paths, a one-line `caption` each; a video is sampled into frames) on any of the three tools, instead of describing them in prose.',
   '- Evidence belongs in the reel: when a link backs a decision or is something the person will want again (a PR, issue, CI run, deploy, doc, thread), pass it in `links` on the card or decided call, or call mcp__hcp__evidence `add`. When the target moves (a draft becomes a PR, a run is re-run), `update` the same `e<n>` id; `drop` what no longer applies. Keep writing inline links in replies too; hcp harvests them into the reel. "[HCP e<n> · NNTR]" is a link the person added themselves: key context.',
@@ -45,11 +46,11 @@ Messages from the surface start with "[HCP":
 - "[HCP phone] on" means the person is on their phone, where cards don't draw, until it says off. Keep using the same tools: ask, handoff and held calls also open a question dialog there, so those calls wait for the person, and the result itself carries the answer ("[HCP c3] … → …"): act on it. Put what they need to decide in the card's own title, detail and draft, and keep replies short.
 - "[HCP layout] ..." is the person describing how the HCP pane should look: call mcp__hcp__layout \`get\`, then \`set\` the smallest spec change that does it (with their words in \`request\`), and say in one line what changed.`
 
-/** What Claude is told, with the watched logins and any extension's rules. */
-export function protocolText(): string {
+/** What Claude is told, with the watched logins, any extension's rules, and what the person has already said (`told`). */
+export function protocolText(told = ''): string {
   const rules = [...protocolRules(watchedLabels()), ...current.protocol]
 
-  return `${PROTOCOL_HEAD}\n${rules.join('\n')}\n${PROTOCOL_MESSAGES}`
+  return `${PROTOCOL_HEAD}\n${rules.join('\n')}\n${PROTOCOL_MESSAGES}${told}`
 }
 
 type Schema = Record<string, unknown>
@@ -104,7 +105,7 @@ export const LINK_PROPS = {
 export const ASK_TOOL = {
   name: 'ask',
   description:
-    "Ask the person to choose, as a clickable card in their chat and HCP pane, instead of writing the options out in prose. Use for any decision among discrete options: approach, environment, scope, yes/no, or approving a draft (put the draft in `draft`). Returns at once. Don't restate the options afterwards. The answer arrives as a message starting \"[HCP <id>]\" (a prompt) or \"[HCP <id> · NNTR]\" (a note, possibly mid-turn).",
+    "Ask the person to choose, as a clickable card in their chat and HCP pane, instead of writing the options out in prose. Use it freely: for their opinion whenever it could improve the work, and for any decision among discrete options (approach, environment, scope, yes/no, or approving a draft, with the draft in `draft`). Returns at once, so carry on with what `meanwhile` says. Don't restate the options afterwards. The answer arrives as a message starting \"[HCP <id>]\" (a prompt) or \"[HCP <id> · NNTR]\" (a note, possibly mid-turn).",
   inputSchema: {
     type: 'object',
     properties: {
@@ -126,6 +127,14 @@ export const ASK_TOOL = {
         },
       },
       multi: { type: 'boolean', description: 'Allow several picks.' },
+      meanwhile: {
+        type: 'string',
+        description: 'What you are doing until they answer, one short line shown on the card: "Going with A; switching later takes a minute", or "Waiting for you". A choice that is hard to undo or reaches others always waits.',
+      },
+      changed: {
+        type: 'string',
+        description: 'Only when hcp answered that they already settled this: what has changed since that could change their answer. The card is then shown, with this on it. Leave it out otherwise.',
+      },
       kind: {
         type: 'string',
         description: 'A short slug for the sort of choice (env-choice, library, scope, naming): hcp compares it with like decisions the person answered before.',
@@ -139,7 +148,7 @@ export const ASK_TOOL = {
       reach: {
         type: 'string',
         enum: ['local', 'own', 'shared', 'notifies'],
-        description: 'Who acting on the choice reaches: shared (others see it) or notifies (people get a message) is always asked, and hides your recommendation until the person picks.',
+        description: 'Who would really notice if you acted on it (own: only the person, such as a private repo nobody else is on): shared (others see it) or notifies (people get a message) is always asked, and hides your recommendation until the person picks.',
       },
       ...MEDIA_PROPS,
       ...LINK_PROPS,
@@ -275,6 +284,8 @@ export type Extension = {
   reach: ReachTag[]
   /** Who estimates a call's reach when the rules can't tell. */
   judge: Judge
+  /** The person's own email addresses: a message to these alone reaches nobody else. */
+  me: string[]
 }
 
 type Layered = {
@@ -284,9 +295,10 @@ type Layered = {
   labels: Labels
   reach: ReachTag[]
   judge: Judge
+  me: string[]
 }
 
-const base = (): Layered => ({ protocol: [], services: { ...SERVICES }, tools: {}, labels: { ...LABELS }, reach: [], judge: 'jev' })
+const base = (): Layered => ({ protocol: [], services: { ...SERVICES }, tools: {}, labels: { ...LABELS }, reach: [], judge: 'jev', me: [] })
 
 let current = base()
 
@@ -300,6 +312,8 @@ export const reachTags = () => current.reach
 
 export const judge = () => current.judge
 
+export const me = (): readonly string[] => current.me
+
 /** Back to the base, then each extension in order: a later one wins a service or label. */
 export function applyExtensions(list: readonly Partial<Extension>[]) {
   const next = base()
@@ -309,6 +323,7 @@ export function applyExtensions(list: readonly Partial<Extension>[]) {
     Object.assign(next.labels, ext.labels)
     next.reach.unshift(...(ext.reach ?? []))
     if (ext.judge) next.judge = ext.judge
+    next.me.push(...(ext.me ?? []))
     for (const [name, tweak] of Object.entries(ext.tools ?? {})) {
       const was = next.tools[name] ?? {}
       next.tools[name] = {
@@ -385,6 +400,12 @@ export function parseExtension(json: string): { extension: Partial<Extension>; p
     const parsed = parseTags(raw.reach)
     extension.reach = parsed.tags
     problems.push(...parsed.problems)
+  }
+
+  if (raw.me !== undefined) {
+    const mine = typeof raw.me === 'string' ? [raw.me] : strings(raw.me)
+    extension.me = mine.filter(a => /^[^\s@]+@[^\s@]+$/.test(a))
+    if (extension.me.length === 0) problems.push('me must be your own email addresses')
   }
 
   if (raw.judge !== undefined) {
@@ -543,7 +564,12 @@ export function reachAnswerText(card: HcpCard, choice: ReachChoice, note: string
 }
 
 export const postedText = (card: HcpCard) =>
-  `Posted as card ${card.id}. Don't restate it in prose. The answer arrives as "[HCP ${card.id}] …" or "[HCP ${card.id} · NNTR] …".`
+  `Posted as card ${card.id}. Don't restate it in prose. The answer arrives as "[HCP ${card.id}] …" or "[HCP ${card.id} · NNTR] …".${
+    card.isWaiting ? " This one is hard to undo or reaches others: don't act on it before the answer." : card.meanwhile ? ` Until then: ${card.meanwhile}` : ''
+  }`
+
+/** Added to an answer sent with "don't ask me this again". */
+export const STANDING_TEXT = ' This is a standing answer: when it comes up again in this project, go with it without asking.'
 
 
 export function parseOptions(raw: unknown): HcpOption[] {

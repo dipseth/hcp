@@ -182,7 +182,7 @@ export const LOOK_BACK_TEXT =
 
 // Parked: work noticed now, for a session of its own.
 
-/** An item nobody touches for this long leaves the list; the ledger keeps it. */
+/** An idea of Claude's that nobody touches for this long leaves the list; the ledger keeps it. What the person parked stays. */
 export const FADE_MS = 21 * 24 * 3_600_000
 
 export type ParkFields = Pick<HcpParked, 'title' | 'prompt' | 'source'> & { why?: string }
@@ -192,13 +192,17 @@ export function addParked(list: readonly HcpParked[], fields: ParkFields, at: nu
   const key = fields.title.trim().toLowerCase()
   const was = list.find(p => p.title.trim().toLowerCase() === key)
   const n = Math.max(0, ...list.map(p => Number(p.id.slice(1)) || 0)) + 1
-  const item: HcpParked = { ...fields, title: clip(fields.title.trim(), 140), id: was?.id ?? `p${n}`, at: was?.at ?? at, touchedAt: at }
+  // Noticed by Claude after the person parked it, it is still theirs.
+  const source = was?.source === 'card' ? 'card' : fields.source
+  const item: HcpParked = { ...fields, source, title: clip(fields.title.trim(), 140), id: was?.id ?? `p${n}`, at: was?.at ?? at, touchedAt: at }
 
   return { list: was ? list.map(p => (p.id === was.id ? item : p)) : [...list, item], item }
 }
 
 export function splitFaded(list: readonly HcpParked[], now: number): { kept: HcpParked[]; faded: HcpParked[] } {
-  return { kept: list.filter(p => now - p.touchedAt < FADE_MS), faded: list.filter(p => now - p.touchedAt >= FADE_MS) }
+  const isKept = (p: HcpParked) => p.source === 'card' || now - p.touchedAt < FADE_MS
+
+  return { kept: list.filter(isKept), faded: list.filter(p => !isKept(p)) }
 }
 
 /**

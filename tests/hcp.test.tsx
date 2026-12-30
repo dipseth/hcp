@@ -4,6 +4,9 @@ import type { On } from 'claude-code'
 import { withNewSections } from '../hooks/layout'
 import { FADE_MS, addParked, freshSessionUrl, nextGate, scopeGate, splitFaded, withAsked } from '../hooks/pace'
 import { harvestLinks, kindOf, parseTypedLink } from '../hooks/evidence'
+import { readGhCall, repoOfRemotes, whoHears } from '../hooks/hears'
+import { answersLike, inForce, isTellable, toldGate, weigh, withBest, withTold, wordsOf } from '../hooks/told'
+import type { HcpDecision, HcpTold } from '../types'
 import { callKey, classifyCall, gateOf, parseTags, recordOf, redact } from '../hooks/reach'
 import { DEFAULT_STEERS, needsBuild, notesFor, rankSteers, saidOf, withDefaults } from '../hooks/steers'
 import { ruleFor } from '../hooks/memory'
@@ -507,9 +510,9 @@ test('the rules sort calls by who they reach, and quoted text is not a command',
   expect(comment.audience).toEqual(['dipseth/hcp#12'])
   expect(at('Bash', { command: 'git push origin main' })).toMatchObject({ level: 'shared', audience: ['origin main'] })
   expect(at('Bash', { command: 'curl -X POST https://api.example.com/v1 -d @x.json' })).toMatchObject({ source: 'none', audience: ['api.example.com'] })
-  expect(at('mcp__claude_ai_weReci__send_recipe_email', { to: 'sam@example.com', body: 'Try this' })).toMatchObject({
+  expect(at('mcp__claude_ai_weReci__send_recipe_email', { to: 'sam@soupclub.org', body: 'Try this' })).toMatchObject({
     level: 'notifies',
-    audience: ['sam@example.com'],
+    audience: ['sam@soupclub.org'],
   })
   expect(at('mcp__claude_ai_weReci__search_recipes', { query: 'soup' }).level).toBe('local')
   expect(at('mcp__claude_ai_google-workspace__execute', { code: 'x' }).source).toBe('none')
@@ -576,7 +579,7 @@ test('a change request goes back to Claude, and Not now is a note with no reply'
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await $.tool.call({ tool: 'Bash', command: COMMENT })
   // Typed only where that server was connected when the types were laid.
-  await $.tool.call({ tool: 'mcp__claude_ai_weReci__send_recipe_email', to: 'sam@example.com', body: 'Try this soup' } as never)
+  await $.tool.call({ tool: 'mcp__claude_ai_weReci__send_recipe_email', to: 'sam@soupclub.org', body: 'Try this soup' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
 
   await ui.input({ key: 'r1-note', text: 'drop the thanks' })
@@ -1943,5 +1946,465 @@ test('the pace rules: unjudged is never beyond, finishing beats starting, items 
   expect([asked.length, asked[0], asked[9]]).toEqual([10, 'ask 0', 'ask 29'])
 
   const saved = { order: ['waiting', 'evidence', 'reply', 'decided', 'grants', 'outward', 'scheduled', 'you-sent', 'recent', 'steer', 'mode', 'auth'] }
-  expect((withNewSections(saved) as { order: string[] }).order.slice(0, 6)).toEqual(['waiting', 'evidence', 'pace', 'look-back', 'parked', 'reply'])
+  expect((withNewSections(saved) as { order: string[] }).order.slice(0, 7)).toEqual(['waiting', 'evidence', 'pace', 'look-back', 'parked', 'told', 'reply'])
+})
+
+// --- told once, and contact that reaches nobody -----------------------------------
+
+const level = (command: string, me: string[] = []) => classifyCall('Bash', { command }, [], me).level
+
+test('only what would really send counts: dry runs, words that look like mail, test addresses and this machine do not', () => {
+  expect(level('gh pr create -R me/app --title x --body y')).toBe('notifies')
+  expect(level('gh pr create -R me/app --title x --body y --dry-run')).toBe('local')
+  expect(level('gh pr create --dry-run && gh issue comment 4 --body hi')).toBe('notifies')
+
+  for (const safe of ['git log --author mail src', 'rg mail src', 'cd mail && ls', 'python mail send']) expect(level(safe)).toBe('local')
+  for (const sends of ['mail -s hi bo@acme.org < f', 'echo hi | mail bo@acme.org', 'sudo -u www mail bo@acme.org', 'X=1 mail bo@acme.org', 'find . -exec mail bo@acme.org {} +', 'echo "$(mail bo@acme.org)" && (mail bo@acme.org)', '/usr/sbin/sendmail bo@acme.org']) {
+    expect(level(sends)).toBe('notifies')
+  }
+  // The line that opens a heredoc goes on after it: this one does send.
+  expect(level('cat <<EOF | mail bo@acme.org\nhello\nEOF')).toBe('notifies')
+
+  expect(level('echo hi | mail someone@example.com')).toBe('local')
+  expect(level('echo hi | mail "$TO" someone@example.com')).toBe('notifies')
+  expect(level('echo hi | mail me@home.net', ['me@home.net'])).toBe('local')
+  expect(level('echo hi | mail me@home.net bo@acme.org', ['me@home.net'])).toBe('notifies')
+
+  const send = (input: Record<string, unknown>) => classifyCall('mcp__mail__send_email', input, [], ['me@home.net']).level
+  expect(send({ to: 'me@home.net', body: 'draft for me' })).toBe('own')
+  expect(send({ to: 'x@example.com', body: 'test' })).toBe('own')
+  expect(send({ to: 'me@home.net', hidden_copy: 'bo@acme.org', body: 'x' })).toBe('notifies')
+  expect(send({ to: 'bo@acme.org', body: 'x' })).toBe('notifies')
+
+  expect(level('curl -X POST http://localhost:3000/api -d x')).toBe('local')
+  expect(level('curl -X POST http://localhost:3000/api -d x && curl -X POST https://api.acme.org -d x')).toBe(undefined)
+})
+
+test('a GitHub call is read only when nothing about it is in doubt', () => {
+  expect(readGhCall('git push -u origin x && gh pr create -R me/app --title t --body "for @bo, not \\`@types\\` or a@b.co" --reviewer cy,@me')).toEqual({
+    noun: 'pr', verb: 'create', repo: 'me/app', named: ['cy', 'bo'], isShared: true,
+  })
+  expect(readGhCall('gh issue comment https://github.com/me/app/issues/7 --body hi')).toMatchObject({ repo: 'me/app', number: 7, named: [] })
+  expect(readGhCall('cd "/w/my app" && gh issue close 9')).toMatchObject({ cd: '/w/my app', number: 9 })
+  expect(readGhCall("gh pr create -R me/app --title t --body \"$(cat <<'EOF'\nCosts $5, run `x`, thanks @dee\nEOF\n)\"")).toMatchObject({ named: ['dee'] })
+  expect(readGhCall("cat > b.md <<'EOF'\nhi @eve\nEOF\ngh issue create -R me/app --title t --body-file b.md")).toMatchObject({ named: ['eve'] })
+  expect(readGhCall('gh issue create -R me/app --title t --body-file notes.md')).toMatchObject({ bodyFile: 'notes.md' })
+
+  for (const doubtful of [
+    'gh pr merge 3 -R me/app', // lands work: keeps its card
+    'gh release create v1 -R me/app',
+    'gh issue comment 3 -R me/app --body "$BODY"',
+    'gh issue comment 3 -R me/app --body "$(cat notes)"',
+    'gh issue comment $N -R me/app --body hi',
+    'gh issue comment --body hi',
+    'gh pr create -R "$REPO" --title t --body b',
+    'gh pr create -Rother/app --title t --body b',
+    'gh pr create -R me/app --title t --fill',
+    'GH_TOKEN=x gh issue comment 3 -R me/app --body hi',
+    'gh issue comment 3 -R me/app --body hi && gh issue comment 4 -R big/app --body hi',
+    'gh issue comment 3 -R me/app --body hi; echo hi | mail bo@acme.org',
+    'cat f | gh issue comment 3 -R me/app -F -',
+    'gen > b.md && gh issue create -R me/app --title t -F b.md',
+    'cd a && cd b && gh issue close 9',
+  ]) expect([doubtful, readGhCall(doubtful)]).toEqual([doubtful, undefined])
+
+  expect(repoOfRemotes('origin\tgit@github.com:me/app.git (fetch)\norigin\tgit@github.com:me/app.git (push)\n')).toBe('me/app')
+  expect(repoOfRemotes('origin\thttps://github.com/me/app (fetch)\nupstream\thttps://github.com/big/app (fetch)\n')).toBe(undefined)
+  expect(repoOfRemotes('origin\thttps://gitlab.com/me/app (fetch)\n')).toBe(undefined)
+})
+
+const logins = (...names: string[]) => ({ totalCount: names.length, nodes: names.map(login => ({ login })) })
+/** GitHub's answer about a repo of `me`'s. */
+const github = (over: Record<string, unknown> = {}) => ({
+  data: { viewer: { login: 'me' }, repository: { isPrivate: true, isFork: false, owner: { login: 'me' }, watchers: logins(), collaborators: logins('me'), owners0: null, owners1: null, owners2: null, ...over } },
+})
+
+test('GitHub says who hears it: nobody on a repo of your own, the people there otherwise, and doubt changes nothing', () => {
+  const create = readGhCall('gh pr create -R me/app --title t --body b')!
+  const comment = readGhCall('gh issue comment 7 -R me/app --body b')!
+  const at = (call: typeof create, answer: unknown) => whoHears(call, 'me/app', answer as never)
+
+  expect(at(create, github())?.level).toBe('own')
+  expect(at(create, github({ isPrivate: false }))?.level).toBe('shared')
+  expect(at(create, github({ collaborators: logins('me', 'bo') }))?.level).toBe('shared') // can see it, isn't told
+  expect(at(create, github({ collaborators: null }))?.level).toBe('shared')
+  expect(at({ ...create, isShared: true }, github())?.level).toBe('shared')
+  expect(at(create, github({ watchers: logins('me', 'bo') }))).toMatchObject({ level: 'notifies', why: 'GitHub tells bo' })
+  expect(at(create, github({ watchers: { totalCount: 40, nodes: [{ login: 'me' }] } }))?.level).toBe('notifies')
+  expect(at({ ...create, named: ['cy'] }, github())).toMatchObject({ level: 'notifies', why: 'GitHub tells cy' })
+  expect(at(create, github({ collaborators: logins('me', 'bo'), owners1: { __typename: 'Blob' } }))?.level).toBe('notifies')
+
+  expect(at(comment, github({ issueOrPullRequest: { participants: logins('me'), assignees: logins() } }))?.level).toBe('own')
+  expect(at(comment, github({ issueOrPullRequest: { participants: logins('me', 'dee'), assignees: logins() } }))).toMatchObject({ level: 'notifies', why: 'GitHub tells dee' })
+  expect(at(comment, { ...github({ issueOrPullRequest: null }), errors: [{ type: 'NOT_FOUND', path: ['repository', 'issueOrPullRequest'] }] })?.level).toBe('own')
+  expect(at(create, { data: { viewer: { login: 'me' }, repository: null }, errors: [{ type: 'NOT_FOUND', path: ['repository'] }] })?.level).toBe('own')
+
+  // Someone else's repo, a fork without -R, or an answer that isn't one: held as before.
+  expect(at(create, github({ owner: { login: 'big' } }))).toBe(undefined)
+  expect(at({ ...create, repo: undefined } as never, github({ isFork: true }))).toBe(undefined)
+  expect(at(create, { data: { viewer: { login: 'me' }, repository: null }, errors: [{ type: 'FORBIDDEN', path: ['repository'] }] })).toBe(undefined)
+  expect(at(create, {})).toBe(undefined)
+})
+
+test('a pull request on your own repo goes through with no card; one that tells someone is held and names them; no answer, held', async ($, on) => {
+  engine(on, KEYED)
+  const ran = tools(on)
+  jev(on, {})
+  const files = ledger(on)
+  let answer: unknown = github()
+  const asked: string[][] = []
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'gh') asked.push([...e.argv])
+
+    return { value: { exitCode: 0, stdout: e.argv[0] === 'gh' ? JSON.stringify(answer) : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  await $.session.start({ cwd: '/work/app', surface: 'vscode', isInteractive: true })
+  const open = (repo: string) => $.tool.call({ tool: 'Bash', command: `gh pr create -R ${repo} --title t --body b` })
+
+  expect((await open('me/app')).deny).toBe(undefined)
+  expect(ran.length).toBe(1)
+  expect(asked[0]).toContain('owner=me')
+  expect(rowsOf(files).find(r => r.type === 'run')).toMatchObject({ branch: 'pass', level: 'own', heard: { was: 'notifies' } })
+
+  answer = github({ watchers: logins('bo') })
+  expect((await open('me/other')).deny).toMatch(/^\[hcp\] Held/)
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await ui.find({ type: 'Text', text: /GitHub tells bo/ })).toBeDefined()
+  await ui.unmount()
+  answer = 'rate limited'
+  expect((await open('me/third')).deny).toMatch(/^\[hcp\] Held/)
+})
+
+test('a yes on an ask card covers the call it was about, once, and nothing the card did not show', async ($, on) => {
+  engine(on, KEYED)
+  const ran = tools(on)
+  ledger(on)
+  const answers: Record<string, number> = { yes_0: 0.95, differs_0: 0.1 }
+  jev(on, answers)
+  await $.session.start({ cwd: '/work/app', surface: 'vscode', isInteractive: true })
+  const id = idOf(
+    await $.tool.call({
+      tool: 'mcp__hcp__ask',
+      title: 'Send this to Bo?',
+      draft: 'To: bo@acme.org\n\nThe label is ready.',
+      options: [{ value: 'send', label: 'Send it' }, { value: 'no', label: 'Hold' }],
+      reach: 'notifies',
+    } as never),
+  )
+  const mail = (to: string) => $.tool.call({ tool: 'mcp__mail__send_email', to, body: 'The label is ready.' } as never)
+  expect((await mail('bo@acme.org')).deny).toMatch(/Held/) // nobody has answered yet
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await ui.press({ key: `${id}-opt-send` })
+  await ui.press({ key: `${id}-send` })
+  await ui.unmount()
+
+  expect((await mail('cy@acme.org')).deny).toMatch(/Held/) // the card never showed this address
+  answers.differs_0 = 0.9
+  expect((await mail('bo@acme.org')).deny).toMatch(/Held/)
+  answers.differs_0 = 0.1
+  expect((await mail('bo@acme.org')).deny).toBe(undefined)
+  expect(ran.length).toBe(1)
+  expect((await mail('bo@acme.org')).deny).toMatch(/Held/) // a second message needs its own yes
+})
+
+test('a card parked, or set aside, is not a yes', async ($, on) => {
+  engine(on, KEYED)
+  tools(on)
+  mock.session(on)
+  ledger(on)
+  jev(on, { yes_0: 0.95, differs_0: 0 })
+  await $.session.start({ cwd: '/work/app', surface: 'vscode', isInteractive: true })
+  const id = idOf(await $.tool.call({ tool: 'mcp__hcp__ask', title: 'Open the PR?', options: [{ value: 'y', label: 'Open it' }, { value: 'n', label: 'No' }], recommended: ['y'] } as never))
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await ui.press({ key: `${id}-park` })
+  await settle()
+  await ui.unmount()
+  expect((await $.tool.call({ tool: 'Bash', command: 'gh pr create -R big/app --title t --body b' })).deny).toMatch(/Held/)
+})
+
+const TOLD = '/home/me/.claude/hcp/told.json'
+const composes = (on: On) => on('prompt.compose', () => ({ sections: [] }) as never)
+const protocolOf = async ($: { prompt: { compose: (e: never) => Promise<{ sections: { id: string; text: string }[] }> } }) =>
+  (await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] } as never)).sections.find(s => s.id === 'hcp:protocol')?.text ?? ''
+
+test('said twice, it is kept: the next session starts with it in the person\'s words, and Forget lets it go', async ($, on) => {
+  engine(on, KEYED)
+  composes(on)
+  const session = mock.session(on)
+  const files = ledger(on)
+  const answers: Record<string, number> = { lasting: 0.9 }
+  jev(on, answers)
+  const say = async (text: string) => {
+    await $.prompt.submit({ text, ...typed } as never)
+    await settle()
+  }
+  await $.session.start({ cwd: '/work/app', surface: 'vscode', isInteractive: true })
+  await say('we can ssh into the pi as admin')
+  const once = JSON.parse(files.get(TOLD)!) as { told: { times: number }[] }
+  expect(once.told.map(t => t.times)).toEqual([1])
+  expect(await protocolOf($ as never)).not.toContain('ssh into the pi')
+
+  // Again on another day.
+  files.set(TOLD, JSON.stringify({ ...once, told: once.told.map(t => ({ ...t, lastAt: 0 })) }))
+  Object.assign(answers, { same_0: 0.95, again_0: 0.95, best_1: 0.9 })
+  await say('remember we can ssh in to the pi, user admin')
+  expect((JSON.parse(files.get(TOLD)!) as { told: { times: number }[] }).told.map(t => t.times)).toEqual([2])
+  // This session has just heard it; its system prompt stays as it was, so its cache holds.
+  expect(await protocolOf($ as never)).not.toContain('ssh in')
+
+  await $.session.start({ cwd: '/work/app', surface: 'vscode', isInteractive: true })
+  expect(await protocolOf($ as never)).toContain('- "remember we can ssh in to the pi, user admin" (said 2 times)')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await ui.press({ key: 'told-toggle' })
+  expect(await ui.find({ type: 'Text', text: /said 2 times/ })).toBeDefined()
+  await ui.press({ key: 't1-forget' })
+  await settle()
+  expect(await ui.find({ key: 'told-toggle' })).toBe(undefined)
+  await ui.unmount()
+  expect((JSON.parse(files.get(TOLD)!) as { told: unknown[] }).told).toEqual([])
+  expect(session.appended().map(r => JSON.stringify(r.message.content)).some(t => t.includes('No longer holds'))).toBe(true)
+  expect(rowsOf(files).some(r => r.name === 'told_right' && r.value === 0)).toBe(true)
+})
+
+test('a script\'s prompts, credentials, long tasks and unjudged words teach nothing', async ($, on) => {
+  engine(on, KEYED)
+  const files = ledger(on)
+  jev(on, { lasting: 0.9, same_0: 0.9, again_0: 0.9 })
+  await $.session.start({ cwd: '/work/app', surface: 'vscode', isInteractive: false })
+  await $.prompt.submit({ text: 'always use the staging database', ...typed } as never)
+  await settle()
+  expect(files.has(TOLD)).toBe(false)
+
+  expect(isTellable('my password is hunter2 for the pi')).toBe(false)
+  expect(isTellable('api_key: abc123 goes there')).toBe(false)
+  expect(isTellable('yes please')).toBe(false)
+  expect(isTellable('x '.repeat(200))).toBe(false)
+  expect(isTellable('use the workspace tools for mail')).toBe(true)
+
+  expect(toldGate(weigh({ known: [] }, {}), { same: 0.7, again: 0.7, lasting: 0.5 }).branch).toBe('skip')
+})
+
+test('what counts as said again: not a resend, not a hunch, and two projects make it hold everywhere', () => {
+  const t = { same: 0.7, again: 0.7, lasting: 0.5 }
+  const day = 86_400_000
+  const hear = (list: HcpTold[], said: string, project: string, at: number, same = 0): HcpTold[] => {
+    const input = { said, project, at, known: list }
+
+    return withTold(list, input, toldGate(weigh(input, { lasting: [0.9], same_0: [same], again_0: [same] }), t))
+  }
+  let list = hear([], 'use pnpm here', 'a', 0)
+  list = hear(list, 'use pnpm here!', 'a', 60_000, 0.9) // a minute later: the same moment
+  expect([list[0]!.times, inForce(list, 'a').length]).toEqual([1, 0])
+  list = hear(list, 'pnpm, not npm', 'a', day, 0.9)
+  expect([list[0]!.times, inForce(list, 'a').length, inForce(list, 'b').length]).toEqual([2, 1, 0])
+  list = hear(list, 'use pnpm', 'b', 2 * day, 0.9)
+  expect(inForce(list, 'c').length).toBe(1)
+  expect(hear(list, 'use bun', 'a', 3 * day, 0.6).length).toBe(2) // near isn't the same
+  // Heard once and never again, it goes; what is in force stays.
+  const later = hear(hear(list, 'use bun', 'a', 3 * day), 'x y z', 'a', 200 * day)
+  expect(later.map(x => x.said[0])).toEqual(['use pnpm here!', 'x y z'])
+})
+
+test('"don\'t ask me this again" sends the answer and keeps it, but never for a choice that reaches others', async ($, on) => {
+  composes(on)
+  const submitted = engine(on, KEYED)
+  const files = ledger(on)
+  jev(on, {})
+  await $.session.start({ cwd: '/work/app', surface: 'vscode', isInteractive: true })
+  const ask = (more: Record<string, unknown>) =>
+    $.tool.call({ tool: 'mcp__hcp__ask', title: 'Tabs or spaces?', options: [{ value: 't', label: 'Tabs' }, { value: 's', label: 'Spaces' }], recommended: ['t'], ...more } as never)
+
+  const posted = await ask({ meanwhile: 'Using tabs; a formatter can switch it' })
+  expect(String(posted.result)).toContain('Until then: Using tabs')
+  const id = idOf(posted)
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await ui.find({ type: 'Text', text: /Until you answer: Using tabs/ })).toBeDefined()
+  await ui.press({ key: `${id}-good` })
+  await settle()
+  expect(submitted[submitted.length - 1]).toMatch(/Tabs or spaces\? → Tabs\. This is a standing answer/)
+  expect((JSON.parse(files.get(TOLD)!) as { told: { said: string[]; source: string }[] }).told).toMatchObject([{ said: ['Tabs or spaces? → Tabs'], source: 'standing' }])
+
+  const risky = await ask({ reach: 'shared', meanwhile: 'Pushing it now' })
+  expect(String(risky.result)).toContain("don't act on it before the answer")
+  expect(String(risky.result)).not.toContain('Pushing it now')
+  expect(await ui.find({ type: 'Text', text: /Until you answer, Claude waits/ })).toBeDefined()
+  expect(await ui.find({ key: `${idOf(risky)}-good` })).toBe(undefined)
+  await ui.unmount()
+
+  await $.session.start({ cwd: '/work/app', surface: 'vscode', isInteractive: true })
+  expect(await protocolOf($ as never)).toContain('"Tabs or spaces? → Tabs" (their standing answer: act on it without asking)')
+})
+
+test('hcp reads back once through older redirects, so what was already said twice counts', async ($, on) => {
+  engine(on, KEYED)
+  const files = ledger(on)
+  composes(on)
+  jev(on, { lasting: 0.9, same_0: 0.9, again_0: 0.9 })
+  on('fs.list', (_, e) => ({ value: [...files.keys()].filter(f => f.startsWith(`${e.path}/`)).map(f => ({ name: f.slice(e.path.length + 1), kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false })) }))
+  const row = (at: number, project: string, said: string) => JSON.stringify({ at, kind: 'mid-turn', project, doing: '', calls: [], said, source: 'live' })
+  const day = Date.UTC(2026, 9, 1)
+  files.set('/home/me/.claude/hcp/interrupts/2026-10-01.jsonl', `${row(day, 'app', 'use the workspace tools for mail')}\n${row(day + 86_400_000, 'site', 'the workspace tools can do mail')}\n`)
+  await $.session.start({ cwd: '/work/other', surface: 'vscode', isInteractive: true })
+  for (let i = 0; i < 40 && !/"readTo": \d{2,}/.test((files.get(TOLD) ?? '"readingAt"').replace(/[\s\S]*"readingAt"[\s\S]*/, '')); i++) await settle()
+  const file = JSON.parse(files.get(TOLD)!) as { told: { times: number; projects: string[] }[]; readTo: number; readingAt?: number }
+  expect(file.told.map(t => [t.times, t.projects])).toEqual([[2, ['app', 'site']]])
+  expect([file.readTo, file.readingAt]).toEqual([day + 86_400_000, undefined])
+
+  await $.session.start({ cwd: '/work/other', surface: 'vscode', isInteractive: true })
+  await settle()
+  expect((JSON.parse(files.get(TOLD)!) as { told: { times: number }[] }).told[0]!.times).toBe(2)
+  expect(await protocolOf($ as never)).toContain('(said 2 times)')
+})
+
+test('parking an unmarked card tells the scope judge it missed one, and what the person parked never fades', async ($, on) => {
+  engine(on, KEYED)
+  mock.session(on)
+  const files = ledger(on)
+  jev(on, { needed: 0.9 })
+  await $.session.start({ cwd: '/work/hcp', surface: 'vscode', isInteractive: true })
+  await $.prompt.submit({ text: 'Fix the login redirect', ...typed } as never)
+  const id = idOf(await $.tool.call(ASK as never))
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await ui.press({ key: `${id}-park` })
+  await settle()
+  await ui.unmount()
+  expect(rowsOf(files).find(r => r.name === 'scope_right')).toMatchObject({ value: 0, label: 'parked-unmarked' })
+
+  const mine = addParked([], { title: 'x', prompt: 'y', source: 'card' }, 0).list
+  expect(splitFaded(mine, FADE_MS * 10).kept.length).toBe(1)
+  // Claude noticing it again doesn't make it Claude's.
+  expect(addParked(mine, { title: 'X', prompt: 'z', source: 'claude' }, 5).item.source).toBe('card')
+})
+
+test('the tenth that is always asked is drawn per session, not from the same few card numbers', () => {
+  const at = (session: string, id: string) => evidenceOf({ session, id, kind: 'scope', outcome: 'pending' } as never, [], {}, { match: 0.7, explore: 0.1 }).explore
+  const picked = Array.from({ length: 400 }, (_, i) => at(`s${i}`, 'c1')).filter(Boolean).length
+  expect(picked).toBeGreaterThan(15)
+  expect(picked).toBeLessThan(70)
+})
+
+test('Claude is told to ask freely, and what not to ask twice', async ($, on) => {
+  engine(on)
+  composes(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const text = await protocolOf($ as never)
+  expect(text).toContain('Ask freely')
+  expect(text).toContain('repetition, not questions')
+  expect(text).toContain('never about questions on how to do what they asked')
+  expect(text).toContain('never warn them about contact that reaches nobody')
+})
+
+const PREFER = {
+  tool: 'mcp__hcp__ask',
+  title: 'Where do unit tests live here?',
+  kind: 'layout',
+  options: [{ value: 'near', label: 'Next to the source' }, { value: 'dir', label: 'In tests/' }],
+  recommended: ['near'],
+}
+
+/** Answers `PREFER` with "In tests/", from the pane. */
+async function answerOnce($: { tool: { call: (e: never) => Promise<{ result?: unknown }> }; ui: { mount: (e: never) => Promise<{ press: (e: { key: string }) => Promise<unknown>; unmount: () => Promise<unknown> }> } }) {
+  const id = idOf(await $.tool.call(PREFER as never))
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' } as never)
+  await ui.press({ key: `${id}-opt-dir` })
+  await ui.press({ key: `${id}-send` })
+  await settle()
+  await ui.unmount()
+}
+
+test('a card an earlier answer settles goes back to Claude with that answer; Ask me brings the question back for good', async ($, on) => {
+  const submitted = engine(on, KEYED)
+  const files = ledger(on)
+  jev(on, { settles_0: 0.95, taste: 0.95 })
+  await $.session.start({ cwd: '/work/app', surface: 'vscode', isInteractive: true })
+  await answerOnce($ as never)
+
+  const again = { ...PREFER, title: 'Where should the parser tests go?', tool_use_id: 'again-1' }
+  const spared = await $.tool.call(again as never)
+  expect(String(spared.result)).toMatch(/^Not asked again: the person already answered this .* "Where do unit tests live here\?" → In tests\/\. Go with that\. It is recorded as d1/)
+  await settle()
+  expect(rowsOf(files).filter(r => r.type === 'settled').map(r => r.branch)).toEqual(['settled'])
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await ui.find({ type: 'Text', text: /Nothing waiting on you/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /you said so before: Where do unit tests live here/ })).toBeDefined()
+  await ui.unmount()
+
+  const row = await $.ui.mount({ plugin: 'hcp', component: 'ToolUse', requestId: 'again-1', surface: 'vscode', props: { tool_use_id: 'again-1', tool: 'mcp__hcp__ask', input: {}, isExpanded: false } } as never)
+  expect(await row.find({ type: 'Text', text: /Not asked again: Where should the parser tests go\? → In tests\// })).toBeDefined()
+  await row.press({ key: 'd1-ask-me' })
+  await settle()
+  await row.unmount()
+  expect(submitted[submitted.length - 1]).toMatch(/^\[HCP d1\] I disagree with "Where should the parser tests go\?"/)
+  expect(rowsOf(files).some(r => r.name === 'settled_right' && r.value === 0)).toBe(true)
+  // That answer settles nothing from here on: the next one is asked.
+  expect(idOf(await $.tool.call(again as never))).toMatch(/^c\d+$/)
+})
+
+test('doubt, a change since, a choice that reaches others, or no judge: the card is shown', async ($, on) => {
+  engine(on, KEYED)
+  ledger(on)
+  const answers: Record<string, number> = { settles_0: 0.95, taste: 0.95 }
+  let isUp = true
+  on('http.fetch', (_, e) => {
+    const asked = Object.keys((JSON.parse(e.init?.body ?? '{}') as { questions?: Record<string, unknown> }).questions ?? {})
+
+    return { value: { status: isUp ? 200 : 500, ok: isUp, headers: {}, text: JSON.stringify({ answers: Object.fromEntries(asked.map(k => [k, { type: 'noul', noul: answers[k] ?? 0 }])) }) } }
+  })
+  on('model.complete', () => ({ value: { isAnswered: false as const, reason: 'empty-reply' as const, usage: {} as never } }))
+  await $.session.start({ cwd: '/work/app', surface: 'vscode', isInteractive: true })
+  await answerOnce($ as never)
+  const isAsked = async (more: Record<string, unknown> = {}) => /^c\d+$/.test(idOf(await $.tool.call({ ...PREFER, ...more } as never)))
+
+  expect(await isAsked()).toBe(false)
+  expect(await isAsked({ reach: 'shared' })).toBe(true)
+  expect(await isAsked({ reversible: false })).toBe(true)
+  expect(await isAsked({ changed: 'the tests/ folder is gone' })).toBe(true)
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await ui.find({ type: 'Text', text: /Asked again: the tests\/ folder is gone/ })).toBeDefined()
+  await ui.unmount()
+
+  answers.now = 0.6
+  expect(await isAsked()).toBe(true)
+  Object.assign(answers, { now: 0, taste: 0.7 })
+  expect(await isAsked()).toBe(true)
+  Object.assign(answers, { taste: 0.95, settles_0: 0.7 })
+  expect(await isAsked()).toBe(true)
+  answers.settles_0 = 0.95
+  isUp = false
+  expect(await isAsked()).toBe(true)
+})
+
+test('only answers that can stand are offered: this project, nothing final, nothing unanswered or disowned', () => {
+  const d = (id: string, more: Partial<HcpDecision>) => ({ id, session: 's', source: 'ask', kind: 'layout', title: `Where do tests live ${id}?`, alternatives: ['a', 'b'], at: 1, repo: 'app', outcome: 'took', picked: 'a', ...more }) as HcpDecision
+  const past = [
+    d('c1', {}),
+    d('c2', { repo: 'site' }),
+    d('c3', { reach: 'shared' }),
+    d('c4', { reversible: false }),
+    d('c5', { outcome: 'pending', picked: undefined }),
+    d('c6', { outcome: 'dismissed', picked: undefined }),
+    d('c7', {}),
+    d('d1', { source: 'decided', outcome: 'disagreed', picked: undefined, settled: { key: 's:c7' } }),
+    d('d2', { source: 'decided', outcome: 'disagreed', picked: undefined, change: 'use c' }),
+    d('c8', { outcome: 'no-pick', picked: undefined, note: 'neither, keep them out' }),
+  ]
+  expect(answersLike({ title: 'Where do tests live?', kind: 'layout' }, past, 'app').map(a => [a.key, a.answer]).sort()).toEqual([
+    ['s:c1', 'a'],
+    ['s:c8', 'neither, keep them out'],
+    ['s:d2', 'use c'],
+  ])
+})
+
+test('the wording Claude is told is the clear one, and it outlasts later typos', () => {
+  const item: HcpTold = { id: 't1', said: ['ssh to 10.1.1.9 as admin', 'its 10.,1.1.9 remember'], projects: ['a'], times: 2, firstAt: 0, lastAt: 0, source: 'repeated' }
+  expect(wordsOf(item)).toBe('its 10.,1.1.9 remember') // nobody judged yet: the latest
+  const judged = withBest(item, { best_0: [0.9], best_1: [0.3], slip_1: [0.9] })
+  expect(wordsOf(judged)).toBe('ssh to 10.1.1.9 as admin')
+  let list = [judged]
+  for (let i = 1; i <= 4; i++) list = withTold(list, { said: `teh pi again ${i}`, project: 'a', at: i * 86_400_000 }, { branch: 'again', reason: '', id: 't1' })
+  expect([wordsOf(list[0]!), list[0]!.said.length, list[0]!.times]).toEqual(['ssh to 10.1.1.9 as admin', 4, 6])
 })

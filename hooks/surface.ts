@@ -151,7 +151,7 @@ export function evidenceOf(decision: HcpDecision, items: readonly HcpDecision[],
     others: p.others?.[0] ?? 1,
     close: p.close?.[0] ?? 0,
     contested: p.contested?.[0] ?? 0,
-    explore: hashToUnit(`${decision.id}:explore`) < t.explore!,
+    explore: hashToUnit(`${decision.session}:${decision.id}:explore`) < t.explore!,
     matched: matched.map(d => d.id),
   }
 }
@@ -213,7 +213,7 @@ export const SURFACE_SPEC = {
       call: 'hcp.evidence@1',
       args: { items: 'precedents.items', p: 'judge' },
       thresholds: { match: 0.7, explore: 0.1 },
-      version: '3',
+      version: '4',
     },
     gate: {
       kind: 'code',

@@ -1,7 +1,7 @@
 {
   "name": "hcp",
-  "version": "0.9.0",
-  "description": "Human Context Protocol: clickable cards, handoffs, no-reply notes, a reach contract that holds calls contacting people for your OK (aligned with your Claude Code permission rules and learning from your answers), steers learned from your interrupts, a pace that rests by default (no pushed next steps, work beyond the task marked and parked for another session, a look back on request), an Evidence reel of the links decisions rest on, and a phone switch that asks through Claude Code's question dialog over Remote Control",
+  "version": "0.10.0",
+  "description": "Human Context Protocol: clickable cards so Claude can ask freely, a memory of what you've already said or answered so you don't repeat it, holds on calls that would really contact people, a pace that rests by default, and an Evidence reel of the links decisions rest on",
   "types": "./types/index.d.ts",
   "userConfig": {
     "typesafe_api_key": {
