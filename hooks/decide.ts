@@ -12,6 +12,7 @@ import { appendJsonl, appendLedger, decidePort, generatePort, readTrace, ROUTES,
 import type { Frame, Judge, Judged, Route } from './ports'
 import { agreedArea, areaOptions, areaQuestion, areasVersion, familyOf, isPoorFit, readingOf } from './areas'
 import { canRead, readPort } from './grow'
+import { byRecordKey, decisionsIn, filesOf, recordKey } from './records'
 import {
   AREAS_ID,
   AREAS_SPEC,
@@ -50,10 +51,10 @@ type Loaded = SavedPipeline & { pipeline: Pipeline }
 let history: HcpDecision[] = []
 let sessionDecisions: () => readonly HcpDecision[] = () => []
 let recentInterrupts: () => readonly InterruptNote[] = () => []
-/** Every past decision as it was last filed: ~/.claude/hcp/areas.json, by `session:id`. */
+/** Every past decision as it was last filed: ~/.claude/hcp/areas.json, by its record key. */
 let filed: Record<string, string> = {}
 const withArea = (d: HcpDecision): HcpDecision => {
-  const area = filed[`${d.session}:${d.id}`]
+  const area = filed[recordKey(d)]
 
   return area === undefined || d.area === area ? d : { ...d, area }
 }
@@ -88,45 +89,34 @@ async function dirOf($: Engine, sub: string) {
 export const relabelled = (d: HcpDecision): HcpDecision =>
   d.source === 'ask' && d.choice === undefined && d.outcome === 'overrode' ? { ...d, outcome: 'picked' } : d
 
-/** The decision rows of some of the ledger's files, the newest state of each, by `session:id`. */
-async function readDecisions($: Engine, pick: (files: string[]) => string[]): Promise<Map<string, HcpDecision>> {
-  const byId = new Map<string, HcpDecision>()
+/** The decisions in the ledger's newest `days`, the newest state of each. */
+async function readDecisions($: Engine, days?: number): Promise<HcpDecision[]> {
+  const lines: string[] = []
   try {
     const dir = await dirOf($, 'ledger')
-    const files = (await $.fs.list(dir)).map(f => f.name).filter(n => n.endsWith('.jsonl')).sort()
-    for (const name of pick(files)) {
-      for (const line of (await $.fs.read(`${dir}/${name}`)).split('\n')) {
-        if (!line.includes('"type":"decision"')) continue
-        try {
-          const row = JSON.parse(line) as { decision?: HcpDecision }
-          if (row.decision?.id) byId.set(`${row.decision.session}:${row.decision.id}`, relabelled(row.decision))
-        } catch {
-          // A torn line is skipped.
-        }
-      }
-    }
+    for (const name of filesOf((await $.fs.list(dir)).map(f => f.name), days)) lines.push(...(await $.fs.read(`${dir}/${name}`)).split('\n'))
   } catch {
     // No ledger yet.
   }
 
-  return byId
+  return [...decisionsIn(lines).values()].map(relabelled)
 }
 
 /** Every decision the ledger holds, however old, and this session's: a rare kind of choice takes months to show. */
 export async function everyDecision($: Engine): Promise<HcpDecision[]> {
-  return latest([...(await readDecisions($, files => files)).values(), ...sessionDecisions()]).map(withArea)
+  return latest([...(await readDecisions($)), ...sessionDecisions()]).map(withArea)
 }
 
-/** The ledger's last 30 files of decisions, and the pipelines Claude saved. */
+/** The ledger's last 30 days of decisions, and the pipelines Claude saved. */
 export async function loadHistory($: Engine) {
-  const byId = await readDecisions($, files => files.slice(-30))
+  const kept = await readDecisions($, 30)
   try {
-    filed = JSON.parse(await $.fs.read(await dirOf($, 'areas.json'))) as Record<string, string>
+    filed = byRecordKey(JSON.parse(await $.fs.read(await dirOf($, 'areas.json'))) as Record<string, string>, kept)
   } catch {
     // Never filed again: decisions count as the challenger filed them.
     filed = {}
   }
-  history = [...byId.values()].slice(-1000).map(withArea)
+  history = kept.slice(-1000).map(withArea)
   saved.clear()
   for (const scope of ['internal', 'external'] as const) {
     try {
@@ -177,7 +167,7 @@ function specPorts(
     decide: decidePort($, judge, judged, specFrame(file.questions)),
     generate,
     records: sink,
-    store: request => appendJsonl($, `facts/${file.spec.id}.jsonl`, { pipeline: file.spec.id, ...request }),
+    store: request => appendJsonl($, `facts/${file.spec.id}-{writer}.jsonl`, { pipeline: file.spec.id, ...request }),
     clock: () => Date.now(),
   }
 }
@@ -313,7 +303,7 @@ const clipJson = (value: unknown, max: number) => {
 /** A past run by its id, from the ledger: what is left when Langfuse has dropped the trace. */
 async function ledgerRun($: Engine, runId: string): Promise<string | undefined> {
   const dir = await dirOf($, 'ledger')
-  const files = (await $.fs.list(dir).catch(() => [])).map(f => f.name).filter(n => n.endsWith('.jsonl')).sort().reverse()
+  const files = filesOf((await $.fs.list(dir).catch(() => [])).map(f => f.name)).reverse()
   for (const name of files) {
     for (const line of (await $.fs.read(`${dir}/${name}`)).split('\n')) {
       if (!line.includes(runId) || line.includes('"type":"decision"') || line.includes('"type":"score"')) continue
@@ -348,7 +338,7 @@ async function traceText($: Engine, name: string): Promise<string> {
 /** The newest record of each decision: a Fine turned Disagree is written twice. */
 function latest(list: readonly HcpDecision[]): HcpDecision[] {
   const byId = new Map<string, HcpDecision>()
-  for (const d of list) byId.set(`${d.session}:${d.id}`, d)
+  for (const d of list) byId.set(recordKey(d), d)
 
   return [...byId.values()]
 }
@@ -412,7 +402,7 @@ export function attentionReport(all: readonly HcpDecision[]): string[] {
 
 const PIPELINE_GUIDE = `Write a decision pipeline as a JSON spec: models estimate, code decides, a person corrects it later.
 Contract: one \`fact\` and \`result\`; at least one code node with role "gate" (branches + thresholds + rules in JSONata, the last rule with no \`when\`); an edge out of the gate for every branch; at least one \`feedback\` edge landing on an earlier node (form "score" with a score config); \`eval\` { dataset, gateMetric: "score_positive" }; an acyclic graph.
-Nodes: read (call a registry primitive), decide (\`questions\`: a set name you supply in \`questions\`, each yes/no as { "type": "noul", "instructions": "... \`input.x\` ..." }: atomic facts, point at state paths with backticks; the state Jev sees is { input, from: upstream outputs }), generate (\`route\`: a route you supply in \`routes\` { model: "haiku"|"sonnet", version, system, maxTokens }), code (transform/derive/validate with \`expr\` in JSONata, or gate with \`rules\`), store (writes to ~/.claude/hcp/facts/<id>.jsonl).
+Nodes: read (call a registry primitive), decide (\`questions\`: a set name you supply in \`questions\`, each yes/no as { "type": "noul", "instructions": "... \`input.x\` ..." }: atomic facts, point at state paths with backticks; the state Jev sees is { input, from: upstream outputs }), generate (\`route\`: a route you supply in \`routes\` { model: "haiku"|"sonnet", version, system, maxTokens }), code (transform/derive/validate with \`expr\` in JSONata, or gate with \`rules\`), store (writes to ~/.claude/hcp/facts/<id>-<writer>.jsonl).
 Inputs and outputs name the schema "json". Count, compare and do arithmetic in code, never in a question.
 Tags make runs findable in Langfuse: top-level \`tags\` are templates over the input (["reach:{reach}"]; one whose field is missing is dropped), and a gate rule may carry \`tags\` (["why:thin-precedent"]), earned when that rule decides. Short key:value slugs with few distinct values, never ids or free text.
 scope "internal": a challenger to how hcp surfaces decisions (input: a decision { kind, title, choice, alternatives, reversible, reach, repo, session }; branches must be ask, tell, log, and each branch's derive node returns { verdict, reason }). It only ever runs in shadow beside the champion until a trial supports it. A fixed floor sits under every surface pipeline: a decision marked reversible: false or reach shared/notifies is asked whatever the pipeline says, so don't spend nodes on that.

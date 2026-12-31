@@ -15,7 +15,7 @@ import './load.ts'
 import { AREA_CASES } from '../hooks/area-cases.ts'
 import { AREAS, flipBack, flipped, withLocal } from '../hooks/areas.ts'
 import type { LocalAreas } from '../hooks/areas.ts'
-import type { HcpDecision } from '../types/index.d.ts'
+import { decisionsIn, filesOf } from '../hooks/records.ts'
 import { askJudge } from './judges.ts'
 import type { JudgeName } from './judges.ts'
 
@@ -25,18 +25,7 @@ const who = args.find(a => ['jev', 'gemini', 'both'].includes(a)) ?? 'jev'
 const waiting = args.filter(a => a.includes('=')).map(a => ({ name: a.slice(0, a.indexOf('=')), what: a.slice(a.indexOf('=') + 1) }))
 const first: JudgeName = who === 'gemini' ? 'gemini' : 'jev'
 const root = `${homedir()}/.claude/hcp`
-const byKey = new Map<string, HcpDecision>()
-for (const name of readdirSync(`${root}/ledger`).filter(n => n.endsWith('.jsonl')).sort()) {
-  for (const line of readFileSync(`${root}/ledger/${name}`, 'utf8').split('\n')) {
-    if (!line.includes('"type":"decision"')) continue
-    try {
-      const { decision } = JSON.parse(line) as { decision?: HcpDecision }
-      if (decision?.id) byKey.set(`${decision.session}:${decision.id}`, decision)
-    } catch {
-      // A torn line is skipped.
-    }
-  }
-}
+const byKey = decisionsIn(filesOf(readdirSync(`${root}/ledger`)).flatMap(name => readFileSync(`${root}/ledger/${name}`, 'utf8').split('\n')))
 const local = existsSync(`${root}/areas-local.json`) ? (JSON.parse(readFileSync(`${root}/areas-local.json`, 'utf8')) as Partial<LocalAreas>) : {}
 const run = promisify(execFile)
 const growth = await look(

@@ -316,15 +316,18 @@ export function reachPorts($: Engine, judge: Judge, judged: Judged, sink: Pipeli
 
 // One write at a time, so two runs finishing together don't drop a line.
 let writing: Promise<void> = Promise.resolve()
+// Adding a line writes the whole file again, so sessions sharing one would undo
+// each other's lines: each running hcp writes files of its own.
+const writer = Math.floor(Math.random() * 36 ** 6).toString(36).padStart(6, '0')
 
-/** Appends one JSON line to ~/.claude/hcp/<path>, `{name}` filled with today's date. Best effort. */
+/** Appends one JSON line to ~/.claude/hcp/<path>, with `{date}` as today's and `{writer}` as this hcp's own. Best effort. */
 export function appendJsonl($: Engine, path: string, row: Record<string, unknown>): Promise<void> {
   writing = writing.then(async () => {
     try {
       const home = await $.env.get('HOME')
       if (!home) return
       const at = await $.clock.now()
-      const file = `${home}/.claude/hcp/${path.replace('{date}', new Date(at).toISOString().slice(0, 10))}`
+      const file = `${home}/.claude/hcp/${path.replace('{date}', new Date(at).toISOString().slice(0, 10)).replace('{writer}', writer)}`
       const was = (await $.fs.exists(file)) ? await $.fs.read(file) : ''
       await $.fs.write(file, `${was}${JSON.stringify({ at, ...row })}\n`)
     } catch {
@@ -335,7 +338,7 @@ export function appendJsonl($: Engine, path: string, row: Record<string, unknown
   return writing
 }
 
-/** Appends one row to today's ledger, ~/.claude/hcp/ledger/<yyyy-mm-dd>.jsonl. */
+/** Appends one row to today's ledger, ~/.claude/hcp/ledger/<yyyy-mm-dd>-<writer>.jsonl. */
 export function appendLedger($: Engine, row: Record<string, unknown>) {
-  return appendJsonl($, 'ledger/{date}.jsonl', row)
+  return appendJsonl($, 'ledger/{date}-{writer}.jsonl', row)
 }

@@ -29,57 +29,7 @@ import {
   smartLater,
   splitPaths,
 } from '../hooks/model'
-
-// The test runner has a real timer; the hooks environment's types don't name it.
-declare const setTimeout: (fn: () => void, ms: number) => unknown
-const settle = () => new Promise<void>(resolve => setTimeout(resolve, 50))
-
-/** Stands in for the engine beneath the plugin, and records what it was asked to send. */
-function engine(on: On, env: Record<string, string> = { HOME: '/nonexistent' }) {
-  const submitted: string[] = []
-  const registered: Record<string, string> = {}
-  const toasts: string[] = []
-  on('tool.register', (_, e) => {
-    registered[e.name] = e.description
-
-    return { value: { tool: `mcp__hcp__${e.name}` } }
-  })
-  on('command.register', (_, e) => ({ value: { command: e.name } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.panes', () => ({ value: [] }))
-  on('ui.status', () => ({ value: undefined }))
-  on('ui.invalidate', () => ({ value: undefined }))
-  on('ui.toast', (_, e) => {
-    toasts.push(e.text)
-
-    return { value: undefined }
-  })
-  on('ui.notify', () => ({ value: { isSent: false as const, reason: 'no-surface' as const } }))
-  const clock = mock.clock(on, { now: Date.UTC(2026, 9, 22, 16, 0) })
-  mock.env(on, env)
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('prompt.submit', (_, e) => {
-    submitted.push(e.text)
-
-    return { text: e.text }
-  })
-
-  return Object.assign(submitted, { registered, toasts, clock })
-}
-
-const PANE = {
-  plugin: 'hcp',
-  component: 'Pane',
-  requestId: 'hcp',
-  props: {
-    title: 'HCP',
-    isFocused: false,
-    bodyColumns: 80,
-    placement: 'dock',
-    scroll: { offset: 0, bodyRows: 40 },
-    view: {},
-  },
-} as const
+import { KEYED, PANE, bodyOf, engine, jevBy, ledger, rowsOf, settle } from './kit'
 
 /**
  * Stands in for the host's files, sips and ffmpeg: every path exists unless it
@@ -479,8 +429,8 @@ function tools(on: On) {
 function jev(on: On, p: Record<string, number>, status = 200) {
   const sent: { headers: Record<string, string>; body: string }[] = []
   on('http.fetch', (_, e) => {
-    sent.push({ headers: { ...(e.init?.headers ?? {}) }, body: e.init?.body ?? '' })
-    const asked = Object.keys((JSON.parse(e.init?.body ?? '{}') as { questions?: Record<string, unknown> }).questions ?? {})
+    sent.push({ headers: { ...(e.init?.headers ?? {}) }, body: bodyOf(e) })
+    const asked = Object.keys((JSON.parse(bodyOf(e)) as { questions?: Record<string, unknown> }).questions ?? {})
     const answers = Object.fromEntries(asked.map(k => [k, { type: 'noul', noul: p[k] ?? 0 }]))
 
     return { value: { status, ok: status < 400, headers: {}, text: status < 400 ? JSON.stringify({ answers, usage: { input_tokens: 400 } }) : 'boom' } }
@@ -489,21 +439,7 @@ function jev(on: On, p: Record<string, number>, status = 200) {
   return sent
 }
 
-/** The ledger's writes, by file. */
-function ledger(on: On) {
-  const files = new Map<string, string>()
-  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
-  on('fs.read', (_, e) => (files.has(e.path) ? { value: files.get(e.path)! } : { deny: `ENOENT: ${e.path}` }))
-  on('fs.write', (_, e) => {
-    files.set(e.path, e.text)
 
-    return { value: undefined }
-  })
-
-  return files
-}
-
-const KEYED = { HOME: '/home/me', HCP_TYPESAFE_API_KEY: 'apikey_SECRET123' }
 
 test('the rules sort calls by who they reach, and quoted text is not a command', () => {
   const at = (tool: string, input: Record<string, unknown>) => classifyCall(tool, input)
@@ -604,7 +540,7 @@ test('an untagged write is judged by Jev, then haiku when Jev fails, and badged 
   let jevUp = true
   const bodies: string[] = []
   on('http.fetch', (_, e) => {
-    bodies.push(e.init?.body ?? '')
+    bodies.push(bodyOf(e))
     const answers = { notifies: { type: 'noul', noul: 0.9 }, visible: { type: 'noul', noul: 0.9 }, remote: { type: 'noul', noul: 1 } }
 
     return { value: jevUp ? { status: 200, ok: true, headers: {}, text: JSON.stringify({ answers }) } : { status: 500, ok: false, headers: {}, text: 'down' } }
@@ -642,7 +578,7 @@ test('"judge": "gemini" asks Gemini\'s Decisions API in place of Jev, then haiku
   let geminiUp = true
   const sent: { url: string; headers: Record<string, string>; body: Record<string, any> }[] = []
   on('http.fetch', (_, e) => {
-    sent.push({ url: e.url, headers: { ...(e.init?.headers ?? {}) }, body: JSON.parse(e.init?.body ?? '{}') as Record<string, any> })
+    sent.push({ url: e.url, headers: { ...(e.init?.headers ?? {}) }, body: JSON.parse(bodyOf(e)) as Record<string, any> })
     const noul = (p: number) => ({ type: 'noul', noul: p, confidence: Math.max(p, 1 - p) })
     const reply = {
       answers: { notifies: noul(0.9), visible: noul(0.9), remote: noul(0.99) },
@@ -742,28 +678,6 @@ test('a tag in hcp.json holds a tool, and the key never reaches a card, a prompt
 })
 
 // --- decisions as evidence ------------------------------------------------------
-
-/** Jev answering every question it is asked from `answer(key)`. */
-function jevBy(on: On, answer: (key: string) => number) {
-  const bodies: Record<string, unknown>[] = []
-  on('http.fetch', (_, e) => {
-    const body = JSON.parse(e.init?.body ?? '{}') as { questions?: Record<string, unknown> }
-    bodies.push(body)
-    const answers = Object.fromEntries(Object.keys(body.questions ?? {}).map(k => [k, { type: 'noul', noul: answer(k) }]))
-
-    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ answers, usage: { input_tokens: 300 } }) } }
-  })
-
-  return bodies
-}
-
-/** The ledger's rows across its files. */
-const rowsOf = (files: Map<string, string>) =>
-  [...files.entries()]
-    .filter(([path]) => path.includes('/ledger/'))
-    .flatMap(([, text]) => text.trim().split('\n'))
-    .filter(Boolean)
-    .map(line => JSON.parse(line) as Record<string, unknown>)
 
 const ENV_ASK = {
   tool: 'mcp__hcp__ask' as const,
@@ -977,7 +891,7 @@ test('ten slugs, one area: the areas challenger tells where the champion still a
 
       return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ data }) } }
     }
-    const body = JSON.parse(e.init?.body ?? '{}') as { state?: Record<string, unknown>; questions?: Record<string, { type: string }> }
+    const body = JSON.parse(bodyOf(e)) as { state?: Record<string, unknown>; questions?: Record<string, { type: string }> }
     if (body.questions?.area) states.push(body.state!)
     const answers = Object.fromEntries(
       Object.entries(body.questions ?? {}).map(([k, q]) => [
@@ -1087,7 +1001,7 @@ function areaJudge(on: On, urls: string[] = []) {
   const at = new Map(AREA_CASES.map(c => [c.title, c.area.replace('/', '_')]))
   on('http.fetch', (_, e) => {
     urls.push(e.url)
-    const body = JSON.parse(e.init?.body ?? '{}') as { state?: { decision?: { title?: string } }; input?: string; questions?: Record<string, { type: string; criteria?: object }> }
+    const body = JSON.parse(bodyOf(e)) as { state?: { decision?: { title?: string } }; input?: string; questions?: Record<string, { type: string; criteria?: object }> }
     const state = body.state ?? (JSON.parse(body.input ?? '{}') as { decision?: { title?: string } })
     const title = state.decision?.title ?? ''
     const isRepair = title.startsWith('Repair')
@@ -1160,9 +1074,9 @@ test('ten poor fits start a look; what passes comes on a card, and the answer ch
   expect(submitted.join(' ')).not.toContain('recover')
   expect(JSON.parse(files.get('/home/me/.claude/hcp/areas-local.json')!)).toMatchObject({ added: [{ family: 'plan', leaf: 'recover' }], watch: [{ name: 'three' }] }) // the two retried drew nothing, so they are dropped
   const filed = JSON.parse(files.get('/home/me/.claude/hcp/areas.json')!) as Record<string, string>
-  expect(filed['s0:c0']).toBe('plan/recover')
-  expect(filed['s2:c90']).toBe('plan/recover')
-  expect(filed['s0:c12']).toBe('design/tooling')
+  expect(filed['s0:c0:1']).toBe('plan/recover')
+  expect(filed['s2:c90:91']).toBe('plan/recover')
+  expect(filed['s0:c12:13']).toBe('design/tooling')
   const after = (await $.command.run({ command: 'hcp', args: 'areas', origin: { kind: 'composer' } } as never)).text ?? ''
   expect(after).toContain('recover (yours)')
   expect(after).toContain('Poor fits since the last look: 0')
@@ -1176,7 +1090,7 @@ test('a second judge is asked only when hcp.json names it, and a choice the two 
   files.set('/home/me/.claude/hcp.json', JSON.stringify({ secondJudge: 'gemini' }))
   on('http.fetch', (_, e) => {
     const isGemini = e.url.includes('generativelanguage')
-    const { questions = {} } = JSON.parse(e.init?.body ?? '{}') as { questions?: Record<string, { type: string; criteria?: object }> }
+    const { questions = {} } = JSON.parse(bodyOf(e)) as { questions?: Record<string, { type: string; criteria?: object }> }
     const answers = Object.fromEntries(
       Object.entries(questions).map(([k, q]) => [
         k,
@@ -1205,7 +1119,7 @@ test('with Langfuse set, a run is one v4 OTLP trace with a span per node, and th
   ledger(on)
   const posts: { url: string; headers: Record<string, string>; body: Record<string, unknown> }[] = []
   on('http.fetch', (_, e) => {
-    posts.push({ url: e.url, headers: { ...(e.init?.headers ?? {}) }, body: JSON.parse(e.init?.body ?? '{}') as Record<string, unknown> })
+    posts.push({ url: e.url, headers: { ...(e.init?.headers ?? {}) }, body: JSON.parse(bodyOf(e)) as Record<string, unknown> })
 
     return { value: { status: 200, ok: true, headers: {}, text: '{}' } }
   })
@@ -2637,7 +2551,7 @@ test('doubt, a change since, a choice that reaches others, or no judge: the card
   const answers: Record<string, number> = { settles_0: 0.95, taste: 0.95 }
   let isUp = true
   on('http.fetch', (_, e) => {
-    const asked = Object.keys((JSON.parse(e.init?.body ?? '{}') as { questions?: Record<string, unknown> }).questions ?? {})
+    const asked = Object.keys((JSON.parse(bodyOf(e)) as { questions?: Record<string, unknown> }).questions ?? {})
 
     return { value: { status: isUp ? 200 : 500, ok: isUp, headers: {}, text: JSON.stringify({ answers: Object.fromEntries(asked.map(k => [k, { type: 'noul', noul: answers[k] ?? 0 }])) }) } }
   })
@@ -2675,14 +2589,14 @@ test('only answers that can stand are offered: this project, nothing final, noth
     d('c5', { outcome: 'pending', picked: undefined }),
     d('c6', { outcome: 'dismissed', picked: undefined }),
     d('c7', {}),
-    d('d1', { source: 'decided', outcome: 'disagreed', picked: undefined, settled: { key: 's:c7' } }),
+    d('d1', { source: 'decided', outcome: 'disagreed', picked: undefined, settled: { key: 's:c7:1' } }),
     d('d2', { source: 'decided', outcome: 'disagreed', picked: undefined, change: 'use c' }),
     d('c8', { outcome: 'no-pick', picked: undefined, note: 'neither, keep them out' }),
   ]
   expect(answersLike({ title: 'Where do tests live?', kind: 'layout' }, past, 'app').map(a => [a.key, a.answer]).sort()).toEqual([
-    ['s:c1', 'a'],
-    ['s:c8', 'neither, keep them out'],
-    ['s:d2', 'use c'],
+    ['s:c1:1', 'a'],
+    ['s:c8:1', 'neither, keep them out'],
+    ['s:d2:1', 'use c'],
   ])
 })
 

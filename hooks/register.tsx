@@ -134,6 +134,7 @@ const mode = atom({ plugin: 'hcp', key: 'mode' } as const, 'pairing' as HcpMode)
 const isConcise = atom({ plugin: 'hcp', key: 'isConcise' } as const, false)
 const isPhone = atom({ plugin: 'hcp', key: 'isPhone' } as const, false)
 const seq = atom({ plugin: 'hcp', key: 'seq' } as const, 0)
+const decidedSeq = atom({ plugin: 'hcp', key: 'decidedSeq' } as const, 0)
 const quickSent = atom({ plugin: 'hcp', key: 'quickSent' } as const, 0)
 const active = atom({ plugin: 'hcp', key: 'active' } as const, '')
 const outbox = atom({ plugin: 'hcp', key: 'outbox' } as const, [] as HcpMedia[])
@@ -265,6 +266,15 @@ async function saveDecisions($: Engine, fn: (list: HcpDecision[]) => HcpDecision
   await update($, decisions, list => (liveDecisions = fn(list).slice(-200)))
 }
 
+/** The next `d<n>`: counted, not read off the list, which holds the newest 200 and is a step behind when Claude records several at once. */
+async function nextDecidedId($: Engine) {
+  const kept = liveDecisions.map(d => (d.source === 'decided' ? Number(d.id.slice(1)) || 0 : 0))
+  let n = 0
+  await update($, decidedSeq, value => (n = Math.max(value, ...kept) + 1))
+
+  return `d${n}`
+}
+
 /**
  * A new decision: kept, run past the surface pipelines in the background, and
  * written to the ledger as pending, so one the person never answers still
@@ -331,7 +341,14 @@ async function answerAreaCard($: Engine, card: HcpCard, note: string) {
     return
   }
   const answeredAt = await $.clock.now()
-  const kind = await answerArea($, card.area, pick, note)
+  let kind: string | undefined
+  try {
+    kind = await answerArea($, card.area, pick, note)
+  } catch (error) {
+    $.ui.toast((error as Error).message)
+
+    return
+  }
   await patchCard($, card.id, c => ({ ...c, note, status: 'answered', delivery: 'nntr', answer: kind ?? 'no change', progress: undefined, answeredAt }))
   drafts.delete(card.id)
   await refreshStatus($)
@@ -2481,7 +2498,7 @@ export const register: Register = (on, options) => {
       const { answer: was, runId } = before
       const at = await $.clock.now()
       const decision = await recordDecision($, {
-        id: `d${liveDecisions.filter(d => d.source === 'decided').length + 1}`,
+        id: await nextDecidedId($),
         source: 'decided',
         kind,
         title: input.title,
@@ -2537,11 +2554,11 @@ export const register: Register = (on, options) => {
     if (typeof input.title !== 'string' || typeof input.choice !== 'string' || typeof input.kind !== 'string') {
       return { deny: 'decided needs `title`, `choice` and `kind`.' }
     }
-    const n = liveDecisions.filter(d => d.source === 'decided').length + 1
-    const evidenceIds = await keepCardLinks($, { id: `d${n}`, ...linkFields(input) })
+    const id = await nextDecidedId($)
+    const evidenceIds = await keepCardLinks($, { id, ...linkFields(input) })
     const decision = await recordDecision($, {
       ...(evidenceIds.length > 0 ? { evidence: evidenceIds } : {}),
-      id: `d${n}`,
+      id,
       source: 'decided',
       kind: input.kind.trim() || 'general',
       title: input.title,
@@ -2681,8 +2698,11 @@ export const register: Register = (on, options) => {
       }
     }
     if (arg === 'shadow') return { text: shadowReport(liveDecisions) }
-    if (arg === 'areas') return { text: await areasText($, pastDecisions()) }
-    if (arg === 'areas look') return { text: await growAreas($, true) }
+    if (arg === 'areas' || arg === 'areas look') {
+      const text = arg === 'areas' ? areasText($, pastDecisions()) : growAreas($, true)
+
+      return { text: await text.catch((error: unknown) => (error as Error).message) }
+    }
     if (arg === 'clear') {
       await update($, cards, list => list.filter(c => c.status === 'open'))
 

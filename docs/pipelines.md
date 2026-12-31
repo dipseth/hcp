@@ -1,6 +1,6 @@
 # How hcp decides
 
-Each judgment in hcp is a [decision pipeline](https://github.com/dipseth/decision-pipeline): a model estimates, code decides, and your answers correct it later. The judge answers yes/no questions with a probability. A gate in code applies the thresholds. Every run and answer goes to `~/.claude/hcp/ledger/<date>.jsonl`, so thresholds can be re-tuned from the records.
+Each judgment in hcp is a [decision pipeline](https://github.com/dipseth/decision-pipeline): a model estimates, code decides, and your answers correct it later. The judge answers yes/no questions with a probability. A gate in code applies the thresholds. Every run and answer goes to `~/.claude/hcp/ledger/<date>-<writer>.jsonl` (each running hcp writes its own file, so sessions never undo each other's rows), so thresholds can be re-tuned from the records.
 
 | Pipeline | Decides | In | Your feedback |
 |---|---|---|---|

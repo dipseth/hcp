@@ -378,6 +378,8 @@ declare module 'claude-code' {
       /** The phone switch: cards that need an answer are asked in Claude Code's question dialog too. */
       isPhone: boolean
       seq: number
+      /** The last `d<n>` given out. */
+      decidedSeq: number
       /** Bumped after each quick message, so its field draws empty again. */
       quickSent: number
       /** The card j/k moved to: its buttons carry the hotkeys. Empty: the first open one. */
