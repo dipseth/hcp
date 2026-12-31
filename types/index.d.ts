@@ -257,7 +257,9 @@ export type HcpDecision = {
    * What each surface pipeline would have done, by pipeline id: the champion and
    * any challenger. `wanted`: the pipeline's own verdict when the floor overrode it.
    */
-  shadow?: Record<string, { verdict: string; reason: string; runId?: string; wanted?: string }>
+  shadow?: Record<string, { verdict: string; reason: string; runId?: string; wanted?: string; area?: string }>
+  /** `family/leaf` (hooks/areas.ts), for a decision made before areas were judged: from ~/.claude/hcp/areas.json. */
+  area?: string
 }
 
 export type HcpMode = 'pairing' | 'heads-down' | 'away' | 'rest'

@@ -76,7 +76,9 @@ const HAIKU_SYSTEM =
   'You estimate probabilities for a permission system. You get a JSON state and yes/no questions about it, keyed by name. ' +
   'Reply with one JSON object and nothing else, mapping every key to the probability (0 to 1) that the answer is yes.'
 
-async function haikuDecide($: Engine, state: unknown, questions: Record<string, JevQuestion>): Promise<DecideResult> {
+async function haikuDecide($: Engine, state: unknown, all: Record<string, JevQuestion>): Promise<DecideResult> {
+  // One number can't answer a multiple-choice question: left out, it reads as unanswered.
+  const questions = Object.fromEntries(Object.entries(all).filter(([, q]) => q.type === 'noul'))
   const reply = await $.model.complete({
     model: 'haiku',
     effort: 'low',
@@ -143,6 +145,22 @@ export const reachFrame: Frame = request => {
   return { state: judgeState(input), questions: questionsFor(input) as Record<string, JevQuestion> }
 }
 
+/** Multiple-choice answers with their probabilities in the order the options were asked: each judge returns its own order. */
+export function inAskedOrder(result: DecideResult, questions: Record<string, JevQuestion>): DecideResult {
+  const distributions = { ...result.distributions }
+  const distributionOptions = { ...result.distributionOptions }
+  for (const [key, q] of Object.entries(questions)) {
+    const got = distributionOptions[key]
+    if (q.type !== 'choice' || got === undefined || distributions[key] === undefined) continue
+    const p = distributions[key]
+    const asked = Object.keys(q.criteria as Record<string, string>)
+    distributions[key] = asked.map(option => p[got.indexOf(option)] ?? 0)
+    distributionOptions[key] = asked
+  }
+
+  return { ...result, distributions, distributionOptions }
+}
+
 /**
  * The decide port: the frame's questions, asked of the chosen judge (Jev or
  * Gemini), then haiku. Choosing one never sends anything to the other. Nothing
@@ -167,7 +185,7 @@ export function decidePort($: Engine, judge: Judge, judged: Judged, frame: Frame
           who === 'jev' ? await jevDecide($, state, questions) : who === 'gemini' ? await geminiDecide($, state, questions) : await haikuDecide($, state, questions)
         judged.by = who
 
-        return { ...result, tags: [`judge:${who}`] }
+        return { ...inAskedOrder(result, questions), tags: [`judge:${who}`] }
       } catch (error) {
         judged.problems.push(redact(`${who}: ${(error as Error).message}`).slice(0, 160))
       }
@@ -230,6 +248,35 @@ export async function initObservability($: Engine) {
 /** A tracer for one run, when Langfuse is configured: the run id becomes its trace id. */
 export function tracerFor($: Engine, tags: readonly string[] = []): Pick<PipelinePorts, 'tracer'> {
   return langfuse ? { tracer: langfuseTracer($, langfuse, ['hcp', ...tags]) } : {}
+}
+
+/** One node of a run, as Langfuse kept it. */
+export type TraceNode = { name: string; input?: unknown; output?: unknown }
+
+const TRACE_TIMEOUT_MS = 6000
+
+/**
+ * A past run's trace, read back from Langfuse: its nodes in the order they ran,
+ * and its page. Undefined without Langfuse, when it can't be reached, or once
+ * the project's retention has dropped the trace; the ledger outlives it.
+ */
+export async function readTrace($: Engine, traceId: string): Promise<{ url: string; nodes: TraceNode[] } | undefined> {
+  if (!langfuse || !/^[0-9a-f]{32}$/.test(traceId)) return undefined
+  try {
+    const response = await within(
+      $,
+      TRACE_TIMEOUT_MS,
+      $.http.fetch(`${langfuse.baseUrl}/api/public/v2/observations?traceId=${traceId}&limit=50&fields=core,basic,io`, { method: 'GET', headers: { authorization: langfuse.auth } }),
+    )
+    if (!response.ok) return undefined
+    const { data } = JSON.parse(response.text) as { data?: (TraceNode & { projectId?: string; startTime?: string })[] }
+    if (!data || data.length === 0) return undefined
+    const nodes = [...data].sort((a, b) => String(a.startTime).localeCompare(String(b.startTime)))
+
+    return { url: `${langfuse.baseUrl}/project/${data[0]!.projectId}/traces/${traceId}`, nodes: nodes.map(({ name, input, output }) => ({ name, input, output })) }
+  } catch {
+    return undefined
+  }
 }
 
 /** Feedback lands twice: a ledger row always, a Langfuse score on the run's trace when configured. */

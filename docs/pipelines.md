@@ -32,9 +32,41 @@ It runs on every decision and is scored against what you did. `/hcp shadow` repo
 
 It asks when it has fewer than 5 like decisions, when you went another way on the last one, when others are affected, and on a random 10%. A Disagree counts as three Fines, an override as two. A card with no recommendation, or no answer, doesn't count. A choice marked hard to undo or reaching others is asked whatever any pipeline says.
 
+### By area
+
+The champion matches a decision with past ones by Claude's `kind` slug, and Claude coins a new slug almost every time: 100 over 218 decisions, 75 of them used once. So it nearly always finds too little precedent, and asks.
+
+`hcp-surface-areas` is hcp's own challenger. The judge files each decision under one of 21 kinds in 8 families ([`hooks/areas.ts`](../hooks/areas.ts)) without seeing the slug:
+
+| Family | Kinds |
+|---|---|
+| `design` | approach, tooling, behavior, look, policy |
+| `plan` | scope, next |
+| `land` | commit, merge, issue |
+| `ship` | deploy, release |
+| `operate` | config, data, device, install |
+| `send` | message, invite |
+| `report` | check, detail: a fact only you can tell, so it is always asked and never scored |
+| `life` | choice |
+
+- **The family holds the record.** It counts every answer in the family, not the ten nearest.
+- **The kind can only push toward asking:** when you went another way on the last one, or kept under 60% of at least 3.
+- **Unsure is allowed.** With no kind at 0.5, a family at 0.6 is enough. Below that it fits no area, and is asked.
+
+Replayed over 105 answered choices the floor doesn't cover (2026-12-31), where the champion asked every time:
+
+| Judge | Cards it would skip | Right on |
+|---|---|---|
+| Jev | 17 | 15 |
+| Gemini | 13 | 10 |
+
+You kept Claude's call on 78% of those 105 anyway, so this doesn't show that it picks well, only that it can now decide. An area alone didn't predict an answer better than your overall rate. `/hcp shadow` keeps the score, and lists your record by area.
+
+`node build/backfill-areas.ts both` files past decisions into `~/.claude/hcp/areas.json`, keeping only what Jev and Gemini agree on. It sends each decision's title and options to both; name one judge to use only that one.
+
 ## Pipelines Claude writes
 
-`mcp__hcp__pipeline` takes JSON specs: `describe` returns the contract and an example, `define` compiles and saves one or returns every problem, `run` and `list` do what they say. An **external** pipeline serves your task. An **internal** one challenges `hcp-surface` and runs beside it in shadow.
+`mcp__hcp__pipeline` takes JSON specs: `describe` returns the contract and an example, `define` compiles and saves one or returns every problem, `run` and `list` do what they say, and `trace` shows why a past decision was judged as it was. An **external** pipeline serves your task. An **internal** one challenges `hcp-surface` and runs beside it in shadow.
 
 ## Calibration
 
@@ -45,6 +77,7 @@ The Jev version is pinned in `hooks/jev.ts`, since thresholds are tuned on one v
 | `node build/calibrate.ts` | Reach: 10 of 10 notifying calls held, 1 false hold in 18. Grants: none passed that shouldn't, none wrongly held. |
 | `node build/calibrate-told.ts` | Cards: 0 of 16 wrong. Repeats: none wrongly joined, 1–2 of 4 missed. |
 | `node build/calibrate-scope.ts` | 14 cards: none wrongly marked, none missed. |
+| `node build/calibrate-areas.ts` | 42 invented choices, on both judges: every family right; right kind 40 (Jev) and 41 (Gemini). On 218 real ones the two chose the same kind for 84% and the same family for 89%. |
 
 - The samples are small. Treat the thresholds as a start.
 - **Gemini** (`gemini-decision-1`), on the same thresholds: the same verdicts on calls that notify people (2026-12-10); no card wrongly skipped, 1 of 7 asked again, and no repeat wrongly joined, 2 of 4 missed (2026-12-30). Add `gemini` after the fixture path to run it: `node build/calibrate-told.ts tests/fixtures/told.json gemini`. The scope cases haven't been run on it.
@@ -54,6 +87,8 @@ The Jev version is pinned in `hooks/jev.ts`, since thresholds are tuned on one v
 ## Langfuse
 
 With the three `HCP_LANGFUSE_*` variables set, each run is a trace with a span per node (OTLP to `/api/public/otel/v1/traces`, ingestion version 4), and each answer is a score on its root observation. Runs are sent once, in the background, with no retries. The ledger has everything regardless.
+
+**Reading one back:** `mcp__hcp__pipeline` with `action: "trace"` and a decision (`c3`) or trace id returns the trace's page and what each node said. Each `hcp-surface-areas` run also lists the newest answers it leaned on under `like`, with their trace ids, so you can follow a verdict back to what it came from. Langfuse drops traces at the end of your project's retention; after that, the answer comes from the ledger.
 
 | Tag | Means |
 |---|---|

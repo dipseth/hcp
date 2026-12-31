@@ -12,7 +12,8 @@ import { DEFAULT_STEERS, needsBuild, notesFor, rankSteers, saidOf, withDefaults 
 import { ruleFor } from '../hooks/memory'
 import { askPages, reachPage, readReply } from '../hooks/phone'
 import { relabelled } from '../hooks/decide'
-import { SURFACE_SPEC, betaLower, evidenceOf, similarPrecedents, withFloor } from '../hooks/surface'
+import { AREA_OPTIONS, areaQuestion, placeOf } from '../hooks/areas'
+import { SURFACE_SPEC, areaEvidence, betaLower, evidenceOf, similarPrecedents, withFloor } from '../hooks/surface'
 import {
   detectService,
   markdownToHtml,
@@ -904,7 +905,102 @@ test('Claude writes a pipeline: problems come back to fix, a good one is saved, 
   await $.tool.call(ENV_ASK)
   await settle()
   const shadows = rowsOf(files).filter(r => r.type === 'shadow').map(r => r.pipeline)
-  expect(shadows).toEqual(['hcp-surface', 'hcp-surface-strict'])
+  expect(shadows).toEqual(['hcp-surface', 'hcp-surface-areas', 'hcp-surface-strict'])
+})
+
+// Areas: the record kept by what a choice is about, not by the slug Claude gave it.
+
+const pointing = (at: Record<string, number>) => AREA_OPTIONS.map(o => at[o] ?? 0)
+const TRACE = (c: string) => c.repeat(32)
+
+test('a decision is filed under a leaf, else under its family, else nowhere', () => {
+  expect(placeOf(pointing({ design_look: 0.8, design_behavior: 0.2 }))).toBe('design/look')
+  expect(placeOf(pointing({ design_look: 0.4, design_behavior: 0.35, land_issue: 0.25 }))).toBe('design')
+  expect(placeOf(pointing({ design_look: 0.4, plan_next: 0.35, land_issue: 0.25 }))).toBeUndefined()
+  // A judge that can't answer multiple choice, or didn't: no area, so the choice is asked.
+  expect(placeOf([0.9])).toBeUndefined()
+  expect(placeOf(undefined)).toBeUndefined()
+  expect(Object.keys((areaQuestion() as unknown as { criteria: object }).criteria)).toEqual([...AREA_OPTIONS])
+})
+
+test('the record by area pools across slugs; its leaf can only speak against it, and facts never count', () => {
+  const past = (id: string, area: string, outcome: HcpDecision['outcome'], at: number): HcpDecision =>
+    ({ id, source: 'ask', kind: `slug-${id}`, title: id, choice: 'x', alternatives: [], session: 'old', at, outcome, area, shadow: { 'hcp-surface': { verdict: 'ask', reason: '', runId: TRACE('a') } } })
+  const now = { ...past('c99', '', 'pending', 100), area: undefined, shadow: undefined } as HcpDecision
+  const kept = Array.from({ length: 8 }, (_, at) => past(`c${at}`, 'design/behavior', 'took', at))
+  const t = { leaf: 0.5, family: 0.6, explore: 0 }
+  const look = { area: pointing({ design_look: 1 }), reversible: [0.9], others: [0.1], close: [0.1] }
+
+  const pooled = areaEvidence(now, [...kept, past('r1', 'report/check', 'overrode', 50), past('s1', 'ship/deploy', 'overrode', 51)], look, t)
+  expect(pooled).toMatchObject({ area: 'design/look', family: 'design', n: 8, nearN: 0, nearRate: 1, lastNo: false })
+  expect(pooled.like[0]).toEqual({ id: 'c7', area: 'design/behavior', outcome: 'took', trace: TRACE('a') })
+
+  // The last one in the same leaf went another way, though the family's newest was kept.
+  const turned = areaEvidence(now, [...kept, past('l1', 'design/look', 'overrode', 5)], look, t)
+  expect(turned).toMatchObject({ n: 9, nearN: 1, nearRate: 0, lastNo: true })
+  // In the ledger and live at once, it counts once.
+  expect(areaEvidence(now, [...kept, ...kept], look, t).n).toBe(8)
+  expect(areaEvidence(now, kept, { ...look, area: [0.5] }, t)).toMatchObject({ family: 'none', n: 0 })
+})
+
+test('ten slugs, one area: the areas challenger tells where the champion still asks, whatever order the judge answers in', async ($, on) => {
+  engine(on, { ...KEYED, HCP_LANGFUSE_PUBLIC_KEY: 'pk', HCP_LANGFUSE_SECRET_KEY: 'sk', HCP_LANGFUSE_BASE_URL: 'https://lf.test' })
+  const files = ledger(on)
+  on('fs.list', (_, e) => ({
+    value: [...files.keys()]
+      .filter(path => path.startsWith(`${e.path}/`))
+      .map(path => ({ name: path.slice(e.path!.length + 1), kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false })),
+  }))
+  const ids = Array.from({ length: 10 }, (_, at) => `c${at + 1}`)
+  files.set(
+    '/home/me/.claude/hcp/ledger/2026-10-20.jsonl',
+    ids
+      .map((id, at) =>
+        JSON.stringify({
+          type: 'decision',
+          decision: { id, source: 'ask', kind: `slug-${id}`, title: `Choice ${id}`, choice: 'a', alternatives: ['a', 'b'], session: 'old', at, outcome: 'took', shadow: { 'hcp-surface': { verdict: 'ask', reason: '', runId: TRACE('b') } } },
+        }),
+      )
+      .join('\n') + '\n',
+  )
+  files.set('/home/me/.claude/hcp/areas.json', JSON.stringify(Object.fromEntries(ids.map(id => [`old:${id}`, 'design/tooling']))))
+  const states: Record<string, unknown>[] = []
+  on('http.fetch', (_, e) => {
+    if (e.url.includes('/v2/observations')) {
+      const data = e.url.includes(TRACE('b')) ? [{ name: 'gate', projectId: 'p1', startTime: '2', output: 'late' }, { name: 'judge', projectId: 'p1', startTime: '1', output: { area: 1 } }] : []
+
+      return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ data }) } }
+    }
+    const body = JSON.parse(e.init?.body ?? '{}') as { state?: Record<string, unknown>; questions?: Record<string, { type: string }> }
+    if (body.questions?.area) states.push(body.state!)
+    const answers = Object.fromEntries(
+      Object.entries(body.questions ?? {}).map(([k, q]) => [
+        k,
+        q.type === 'choice'
+          ? { type: 'choice', choice: 'design_tooling', probabilities: Object.fromEntries([...AREA_OPTIONS].reverse().map(o => [o, o === 'design_tooling' ? 1 : 0])) }
+          : { type: 'noul', noul: k === 'reversible' ? 0.9 : 0.1 },
+      ]),
+    )
+
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ answers, usage: { input_tokens: 300 } }) } }
+  })
+  await $.session.start({ cwd: '/work/hcp', surface: 'desktop', isInteractive: true })
+  const card = idOf(await $.tool.call(ENV_ASK))
+  await settle()
+
+  const shadows = rowsOf(files).filter(r => r.type === 'shadow')
+  expect(shadows.find(r => r.pipeline === 'hcp-surface')).toMatchObject({ verdict: 'ask' })
+  expect(shadows.find(r => r.pipeline === 'hcp-surface-areas')).toMatchObject({ verdict: 'tell', area: 'design/tooling' })
+  expect(JSON.stringify(states[0])).not.toContain('env-choice') // filed by what it decides, not by Claude's slug
+
+  const report = (await $.command.run({ command: 'hcp', args: 'shadow', origin: { kind: 'composer' } } as never)).text ?? ''
+  expect(report).toContain('- design: 10/10 (tooling 10/10)')
+
+  // Why it was judged so: from Langfuse while the trace lasts, else from the ledger.
+  const trace = async (name: string) => String((await $.tool.call({ tool: 'mcp__hcp__pipeline', action: 'trace', name } as never)).result)
+  expect(await trace(TRACE('b'))).toBe('https://lf.test/project/p1/traces/' + TRACE('b') + '\n  judge: {"area":1}\n  gate: late')
+  expect(await trace(card)).toMatch(/^hcp-surface-areas → tell .*from the ledger/)
+  expect(await trace('nope')).toContain('No run nope')
 })
 
 test('with Langfuse set, a run is one v4 OTLP trace with a span per node, and the card answer is a score on its root observation', async ($, on) => {

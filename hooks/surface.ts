@@ -10,6 +10,7 @@ import { compilePipelineSpec, defineRegistry, hashToUnit, jsonataEngine, z } fro
 import type { CompileResult, Distributions, SpecRegistry } from './vendor/dp.js'
 
 import type { HcpDecision } from '../types'
+import { FACTS, PLACE_THRESHOLDS, areaQuestion, familyOf, placeOf } from './areas'
 import type { InterruptNote } from './reach'
 
 // An ask that recommended nothing and got a pick (`picked`) is in neither set:
@@ -156,6 +157,72 @@ export function evidenceOf(decision: HcpDecision, items: readonly HcpDecision[],
   }
 }
 
+export const AREAS_ID = 'hcp-surface-areas'
+
+/** A decision's area: as the challenger filed it when it was made, else as build/backfill-areas.ts did later. */
+export const areaOf = (d: Pick<HcpDecision, 'area' | 'shadow'>): string | undefined => d.shadow?.[AREAS_ID]?.area ?? d.area
+
+/** Whether it asked the person for a fact: no call of Claude's to keep or override, so it scores no pipeline. */
+export const isFact = (d: Pick<HcpDecision, 'area' | 'shadow'>) => familyOf(areaOf(d) ?? '') === FACTS
+
+/** The Langfuse trace of a decision's own run, when it had one: a run key (no tracer) is not a trace. */
+export const traceOf = (d: Pick<HcpDecision, 'shadow'>): string | undefined =>
+  [d.shadow?.[AREAS_ID]?.runId, d.shadow?.['hcp-surface']?.runId].find(id => id !== undefined && /^[0-9a-f]{32}$/.test(id))
+
+/** The areas judge reads what is being decided, not Claude's `kind`, so its filing can't lean on the slug. */
+export function areasFrame(decision: HcpDecision, interrupts: readonly InterruptNote[] = []) {
+  const { title, choice, alternatives } = decision
+
+  return {
+    state: { decision: { title, choice, alternatives }, ...(interrupts.length > 0 ? { interrupts } : {}) },
+    questions: { area: areaQuestion(), ...surfaceFrame(decision, [], interrupts).questions },
+  }
+}
+
+export type AreaEvidence = Omit<Evidence, 'matched'> & {
+  /** `family/leaf`, or the family alone; absent when the judge couldn't place it. */
+  area?: string
+  family: string
+  /** The person's answers in the same leaf, unweighted: they can speak against the family's record, never for it. */
+  nearN: number
+  nearRate: number
+  /** The newest answers it leans on, each with the trace of the run that made it. */
+  like: { id: string; area: string; outcome: string; trace?: string }[]
+}
+
+const MAX_LIKE = 5
+
+/** The person's record in the decision's family, and in its leaf. Every past answer there counts: the judge has already said what it is about. */
+export function areaEvidence(decision: HcpDecision, pool: readonly HcpDecision[], p: Distributions, t: Record<string, number>): AreaEvidence {
+  const area = placeOf(p.area, t)
+  const family = area === undefined ? 'none' : familyOf(area)
+  const key = (d: HcpDecision) => `${d.session}:${d.id}`
+  // A resumed session's decisions are in the ledger and live: one of each.
+  const past = [...new Map(pool.map(d => [key(d), d])).values()]
+    .filter(d => key(d) !== key(decision) && isResolved(d) && familyOf(areaOf(d) ?? '') === family)
+    .sort((a, b) => b.at - a.at)
+  const near = area?.includes('/') ? past.filter(d => areaOf(d) === area) : []
+  const { n, rate, lower, reversible, others, close, contested, explore } = evidenceOf(decision, past, { ...p, ...Object.fromEntries(past.map((_, at) => [`same_kind_${at}`, [1]])) }, { ...t, match: 1 })
+  const newest = near[0] ?? past[0]
+
+  return {
+    ...(area !== undefined ? { area } : {}),
+    family,
+    n,
+    rate,
+    lower,
+    lastNo: newest !== undefined && NEEDED.has(newest.outcome) && newest.outcome !== 'no-pick',
+    nearN: near.length,
+    nearRate: near.length === 0 ? 1 : Math.round((near.filter(d => STOOD.has(d.outcome)).length / near.length) * 1000) / 1000,
+    reversible,
+    others,
+    close,
+    contested,
+    explore,
+    like: [...near, ...past.filter(d => !near.includes(d))].slice(0, MAX_LIKE).map(d => ({ id: d.id, area: areaOf(d)!, outcome: d.outcome, ...(traceOf(d) ? { trace: traceOf(d)! } : {}) })),
+  }
+}
+
 /**
  * The floor under every surface pipeline, champion or challenger: a choice
  * Claude marked hard to undo, or one that reaches other people, is always
@@ -285,6 +352,55 @@ export const SURFACE_SPEC = {
   eval: { dataset: 'hcp-surface-eval', gateMetric: 'score_positive' },
 } as const
 
+const { gate: championGate, ask, tell, log } = SURFACE_SPEC.nodes
+const ruleFor = (tag: string) => championGate.rules.filter(r => r.tags.some(t => t === tag))
+
+/**
+ * A challenger: the same record and gate, kept by area instead of by the ten
+ * nearest slugs. Replayed on 105 answered choices (2026-12-31), where the
+ * champion always asked, it would have skipped 17 cards and been right on 15
+ * with Jev, 13 and 10 with Gemini. 78% of those choices were kept anyway, so
+ * that proves nothing yet: shadow only, until it has a record of its own.
+ */
+export const AREAS_SPEC = {
+  ...SURFACE_SPEC,
+  id: AREAS_ID,
+  nodes: {
+    judge: { kind: 'decide', questions: 'hcp-areas', version: '1' },
+    evidence: {
+      kind: 'code',
+      role: 'transform',
+      call: 'hcp.area-record@1',
+      args: { p: 'judge' },
+      thresholds: { ...PLACE_THRESHOLDS, explore: 0.1 },
+      version: '1',
+    },
+    gate: {
+      ...championGate,
+      thresholds: { ...championGate.thresholds, near_n: 3, near: 0.6 },
+      rules: [
+        { when: `e.family = "${FACTS}"`, branch: 'ask', reason: "'a fact only you can tell'", tags: ['why:fact'] },
+        ...ruleFor('why:explore'),
+        { when: 'e.family = "none"', branch: 'ask', reason: "'fits no area'", tags: ['why:no-area'] },
+        { when: 'e.n < $t.min_n', branch: 'ask', reason: "'too little precedent: ' & $string(e.n) & ' in ' & e.family", tags: ['why:thin-precedent'] },
+        ...ruleFor('why:last-no'),
+        {
+          when: 'e.nearN >= $t.near_n and e.nearRate < $t.near',
+          branch: 'ask',
+          reason: "'you often go another way on ' & e.area & ': ' & $string($round(e.nearRate * 100)) & '% kept of ' & $string(e.nearN)",
+          tags: ['why:weak-leaf'],
+        },
+        ...['why:affects-others', 'why:hard-to-undo', 'why:contested', 'why:record', 'why:weak-record'].flatMap(ruleFor),
+      ],
+      version: '1',
+    },
+    ask,
+    tell,
+    log,
+  },
+  edges: [{ from: 'judge', to: 'evidence' }, ...SURFACE_SPEC.edges.filter(e => e.from !== 'precedents' && e.from !== 'judge')],
+}
+
 /**
  * What a spec may call. `pool` is read at each run, so precedents recorded a
  * moment ago count. Pipelines Claude writes get the same registry.
@@ -309,6 +425,15 @@ export function hcpRegistry(pool: () => readonly HcpDecision[]): SpecRegistry {
         args: z.object({ items: json, p: json }),
         run: (args: { items: unknown; p: unknown }, ctx: { input: unknown; thresholds: Readonly<Record<string, number>> }) =>
           evidenceOf(ctx.input as HcpDecision, (args.items ?? []) as HcpDecision[], (args.p ?? {}) as Distributions, ctx.thresholds),
+      },
+      {
+        id: 'hcp.area-record',
+        version: '1',
+        describe:
+          "The person's record in the decision's area, from a judge that asked the `hcp-areas` questions (a set hcp supplies): area, family (`none` when unplaced, `report` when it asks for a fact), n, rate, lower and lastNo as in hcp.evidence but over the whole family, nearN and nearRate for the leaf, like (the newest answers, each with its Langfuse trace id).",
+        args: z.object({ p: json }),
+        run: (args: { p: unknown }, ctx: { input: unknown; thresholds: Readonly<Record<string, number>> }) =>
+          areaEvidence(ctx.input as HcpDecision, pool(), (args.p ?? {}) as Distributions, ctx.thresholds),
       },
     ],
     schemas: { 'hcp.decision': json, json },
