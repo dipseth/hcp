@@ -1,0 +1,24 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: chat/package-lock.json
+      # The newest one, as hcp's users have: a release that breaks hcp should fail here first.
+      - run: npm install -g @anthropic-ai/claude-code
+      - run: sh build/check.sh

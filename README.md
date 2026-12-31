@@ -151,6 +151,6 @@ A malformed file is reported in a toast and skipped.
 
 ## Developing
 
-Name the clone in `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json`, or run `claude --plugin-dir <folder>`. Check it with `claude plugin test` and `claude plugin validate`.
+Name the clone in `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json`, or run `claude --plugin-dir <folder>`. Before a change lands, run `sh build/check.sh`: types, tests and manifest for the plugin and for `chat/`. CI runs the same on every pull request, with the newest Claude Code.
 
 How hcp decides, how well it does, and what it logs: [docs/pipelines.md](docs/pipelines.md).
