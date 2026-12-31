@@ -27,15 +27,26 @@ const listed = (on: On, files: Map<string, string>) =>
       .map(path => ({ name: path.slice(e.path!.length + 1), kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false })),
   }))
 
-test('choices recorded at once get an id each, and ids go on past the 200 kept', async ($, on) => {
+test('choices recorded at once get an id each', async ($, on) => {
   engine(on, KEYED)
   ledger(on)
   jevBy(on, () => 0.5)
   await $.session.start(START)
   expect((await Promise.all(['one', 'two', 'three'].map(t => $.tool.call(decided(t))))).map(idIn).sort()).toEqual(['d1', 'd2', 'd3'])
-  const ids: (string | undefined)[] = []
-  for (let n = 4; n <= 204; n++) ids.push(idIn(await $.tool.call(decided(`choice ${n}`))))
-  expect(ids).toEqual(Array.from({ length: 201 }, (_, n) => `d${n + 4}`))
+})
+
+test('ids go on from the newest of the 200 kept, as when hcp is updated mid-session', async ($, on) => {
+  engine(on, KEYED)
+  ledger(on)
+  jevBy(on, () => 0.5)
+  const kept = Array.from({ length: 200 }, (_, n) => made(`d${n + 5}`, n, { source: 'decided', outcome: 'pending' }))
+  on('state.get', { plugin: 'hcp', key: 'decisions' }, async (_, e, next) => {
+    const was = await next(e)
+
+    return was.value?.value === undefined ? ({ value: { value: kept, version: was.value?.version ?? 0 } } as never) : was
+  })
+  await $.session.start(START)
+  expect([idIn(await $.tool.call(decided('one'))), idIn(await $.tool.call(decided('two')))]).toEqual(['d205', 'd206'])
 })
 
 test('a resumed session counts from c1 again, and both of its first cards are kept', () => {
