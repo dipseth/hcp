@@ -12,6 +12,7 @@ import type { CompileResult, Distributions, SpecRegistry } from './vendor/dp.js'
 import type { HcpDecision } from '../types'
 import { FACTS, PLACE_THRESHOLDS, areaQuestion, familyOf, placeOf } from './areas'
 import type { InterruptNote } from './reach'
+import { recordKey } from './records'
 
 // An ask that recommended nothing and got a pick (`picked`) is in neither set:
 // there was no call of Claude's to keep or override, so it is no precedent and scores no pipeline.
@@ -44,8 +45,7 @@ export function similarPrecedents(decision: HcpDecision, pool: readonly HcpDecis
     (d.kind === decision.kind ? 4 : 0) + (d.repo !== undefined && d.repo === decision.repo ? 2 : 0) + (d.session === decision.session ? 1 : 0)
 
   return pool
-    // Card ids restart each session: a decision is its id within its session.
-    .filter(d => !(d.id === decision.id && d.session === decision.session) && isResolved(d))
+    .filter(d => recordKey(d) !== recordKey(decision) && isResolved(d))
     .sort((a, b) => score(b) - score(a) || b.at - a.at)
     .slice(0, MAX_PRECEDENTS)
 }
@@ -196,10 +196,9 @@ const MAX_LIKE = 5
 export function areaEvidence(decision: HcpDecision, pool: readonly HcpDecision[], p: Distributions, t: Record<string, number>): AreaEvidence {
   const area = placeOf(p.area, t)
   const family = area === undefined ? 'none' : familyOf(area)
-  const key = (d: HcpDecision) => `${d.session}:${d.id}`
   // A resumed session's decisions are in the ledger and live: one of each.
-  const past = [...new Map(pool.map(d => [key(d), d])).values()]
-    .filter(d => key(d) !== key(decision) && isResolved(d) && familyOf(areaOf(d) ?? '') === family)
+  const past = [...new Map(pool.map(d => [recordKey(d), d])).values()]
+    .filter(d => recordKey(d) !== recordKey(decision) && isResolved(d) && familyOf(areaOf(d) ?? '') === family)
     .sort((a, b) => b.at - a.at)
   const near = area?.includes('/') ? past.filter(d => areaOf(d) === area) : []
   const { n, rate, lower, reversible, others, close, contested, explore } = evidenceOf(decision, past, { ...p, ...Object.fromEntries(past.map((_, at) => [`same_kind_${at}`, [1]])) }, { ...t, match: 1 })

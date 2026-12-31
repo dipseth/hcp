@@ -10,6 +10,7 @@ import type { HcpParked, HcpTold } from '../types'
 import { splitFaded } from './pace'
 import { appendJsonl, appendLedger } from './ports'
 import type { AnswerRow, CallFacts } from './reach'
+import { filesOf } from './records'
 import type { InterruptRow, SteerFile } from './steers'
 
 type Engine = EngineInterface
@@ -29,11 +30,10 @@ async function hcpDir($: Engine) {
   return home ? `${home}/.claude/hcp` : undefined
 }
 
-async function linesOf($: Engine, dir: string, keep: number): Promise<string[]> {
+async function linesOf($: Engine, dir: string, days: number): Promise<string[]> {
   try {
-    const files = (await $.fs.list(dir)).map(f => f.name).filter(n => n.endsWith('.jsonl')).sort().slice(-keep)
     const out: string[] = []
-    for (const name of files) out.push(...(await $.fs.read(`${dir}/${name}`)).split('\n').filter(Boolean))
+    for (const name of filesOf((await $.fs.list(dir)).map(f => f.name), days)) out.push(...(await $.fs.read(`${dir}/${name}`)).split('\n').filter(Boolean))
 
     return out
   } catch {
@@ -53,7 +53,7 @@ const parse = <T>(line: string): T | undefined => {
 export async function loadMemory($: Engine) {
   const dir = await hcpDir($)
   if (dir === undefined) return
-  interrupts = (await linesOf($, `${dir}/interrupts`, 61)).flatMap(l => parse<InterruptRow>(l) ?? []).slice(-2000)
+  interrupts = (await linesOf($, `${dir}/interrupts`, 61)).flatMap(l => parse<InterruptRow>(l) ?? []).sort((a, b) => a.at - b.at).slice(-2000)
   answers = []
   presses = {}
   for (const line of await linesOf($, `${dir}/ledger`, 60)) {
@@ -67,10 +67,10 @@ export async function loadMemory($: Engine) {
   }
 }
 
-/** Keeps an interrupt: in memory now, in ~/.claude/hcp/interrupts/<date>.jsonl for later sessions. */
+/** Keeps an interrupt: in memory now, in ~/.claude/hcp/interrupts/<date>-<writer>.jsonl for later sessions. */
 export async function rememberInterrupt($: Engine, row: InterruptRow) {
   interrupts = [...interrupts, row].slice(-2000)
-  await appendJsonl($, 'interrupts/{date}.jsonl', row as unknown as Record<string, unknown>)
+  await appendJsonl($, 'interrupts/{date}-{writer}.jsonl', row as unknown as Record<string, unknown>)
 }
 
 /** Counts an answer at once, so the record moves within the session; the ledger row is written by the scores port. */

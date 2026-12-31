@@ -9,6 +9,7 @@ import { definePipeline, z } from './vendor/dp.js'
 import type { JevQuestion, NodeRunArgs } from './vendor/dp.js'
 
 import type { HcpDecision, HcpTold } from '../types'
+import { oldKey, recordKey } from './records'
 
 const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1)}…`)
 
@@ -253,9 +254,9 @@ export function answersLike(card: { title: string; kind: string }, past: readonl
 
   return past
     .flatMap(d => {
-      const key = `${d.session}:${d.id}`
+      const key = recordKey(d)
       const answer = answerOf(d)
-      if (!answer || d.repo !== repo || isFinal(d) || disowned.has(key)) return []
+      if (!answer || d.repo !== repo || isFinal(d) || disowned.has(key) || disowned.has(oldKey(d))) return []
 
       return [{ near: likeness(card.title, d.title) + (d.kind === card.kind ? 0.2 : 0), item: { key, title: d.title, options: d.alternatives, answer, ...(d.note && d.note !== answer ? { note: d.note } : {}), at: d.at } }]
     })

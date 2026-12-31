@@ -13,7 +13,7 @@ import { homedir } from 'node:os'
 import './load.ts'
 import { AREAS, areaQuestion, familyOf, placeOf, useAreas, withLocal } from '../hooks/areas.ts'
 import type { LocalAreas } from '../hooks/areas.ts'
-import type { HcpDecision } from '../types/index.d.ts'
+import { byRecordKey, decisionsIn, filesOf } from '../hooks/records.ts'
 import { askJudge } from './judges.ts'
 import type { JudgeName } from './judges.ts'
 
@@ -26,18 +26,7 @@ const judges: JudgeName[] = who === 'both' ? ['jev', 'gemini'] : [who as JudgeNa
 const root = `${homedir()}/.claude/hcp`
 // The person's own tree, when they have changed it.
 if (existsSync(`${root}/areas-local.json`)) useAreas(withLocal(AREAS, { added: [], merged: {}, ...(JSON.parse(readFileSync(`${root}/areas-local.json`, 'utf8')) as Partial<LocalAreas>) }))
-const byKey = new Map<string, HcpDecision>()
-for (const name of readdirSync(`${root}/ledger`).filter(n => n.endsWith('.jsonl')).sort()) {
-  for (const line of readFileSync(`${root}/ledger/${name}`, 'utf8').split('\n')) {
-    if (!line.includes('"type":"decision"')) continue
-    try {
-      const { decision } = JSON.parse(line) as { decision?: HcpDecision }
-      if (decision?.id) byKey.set(`${decision.session}:${decision.id}`, decision)
-    } catch {
-      // A torn line is skipped.
-    }
-  }
-}
+const byKey = decisionsIn(filesOf(readdirSync(`${root}/ledger`)).flatMap(name => readFileSync(`${root}/ledger/${name}`, 'utf8').split('\n')))
 
 const agreed = (areas: (string | undefined)[]) => {
   const [first] = areas
@@ -58,7 +47,7 @@ for (const [area, n] of Object.entries(counts).sort((a, b) => b[1] - a[1])) cons
 if (args.includes('--dry')) console.log('dry run: nothing written')
 else {
   const file = `${root}/areas.json`
-  const was = existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, string>) : {}
+  const was = existsSync(file) ? byRecordKey(JSON.parse(readFileSync(file, 'utf8')) as Record<string, string>, [...byKey.values()]) : {}
   writeFileSync(file, `${JSON.stringify({ ...was, ...areas }, null, 1)}\n`, { mode: 0o600 })
   console.log(`wrote ${file}`)
 }

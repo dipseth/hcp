@@ -1,6 +1,6 @@
 {
   "name": "hcp",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "Human Context Protocol: clickable cards so Claude can ask freely, a memory of what you've already said or answered so you don't repeat it, holds on calls that would really contact people, a pace that rests by default, and an Evidence reel of the links decisions rest on",
   "types": "./types/index.d.ts",
   "userConfig": {

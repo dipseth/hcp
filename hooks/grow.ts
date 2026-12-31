@@ -14,6 +14,7 @@ import { MAX_WATCHED, PILE, WORTH_WAITING, fileAll, look } from './growth'
 import type { Choice, Growth, GrowthPorts, Suggestion, Trial } from './growth'
 import { appendLedger, askOne } from './ports'
 import type { Judge } from './ports'
+import { byRecordKey, recordKey } from './records'
 import { AREAS_ID, areaOf } from './surface'
 
 type Engine = EngineInterface
@@ -33,16 +34,24 @@ const LOOKING_MS = 15 * 60_000
 const UNUSED_MS = 90 * 24 * 3_600_000
 const UNUSED_UNDER = 3
 
+/** What the person is told when their tree can't be read: nothing writes over it until they have looked. */
+export const AREAS_MALFORMED = 'hcp: ~/.claude/hcp/areas-local.json is malformed; fix or remove it.'
+
 async function pathOf($: Engine, name: string) {
   return `${(await $.env.get('HOME')) ?? ''}/.claude/hcp/${name}`
 }
 
+/** No file is no changes yet. One that won't parse throws, so it is never written over. */
 export async function readGrowth($: Engine): Promise<GrowthState> {
+  const path = await pathOf($, 'areas-local.json')
+  if (!(await $.fs.exists(path))) return { ...EMPTY }
   try {
-    return { ...EMPTY, ...(JSON.parse(await $.fs.read(await pathOf($, 'areas-local.json'))) as Partial<GrowthState>) }
+    const state = { ...EMPTY, ...(JSON.parse(await $.fs.read(path)) as Partial<GrowthState>) }
+    if ([state.added, state.watch, state.declined].every(Array.isArray)) return state
   } catch {
-    return { ...EMPTY }
+    // Said below, as for a file of the wrong shape.
   }
+  throw new Error(AREAS_MALFORMED)
 }
 
 async function saveGrowth($: Engine, state: GrowthState) {
@@ -51,11 +60,14 @@ async function saveGrowth($: Engine, state: GrowthState) {
 
 /** At session start: the person's tree, not just the one hcp ships. */
 export async function loadAreas($: Engine): Promise<void> {
-  useAreas(withLocal(AREAS, await readGrowth($)))
+  try {
+    useAreas(withLocal(AREAS, await readGrowth($)))
+  } catch {
+    $.ui.toast(AREAS_MALFORMED)
+  }
 }
 
-const keyOf = (d: HcpDecision) => `${d.session}:${d.id}`
-const choiceOf = (d: HcpDecision): Choice => ({ key: keyOf(d), session: d.session, title: d.title, ...(d.choice !== undefined ? { choice: d.choice } : {}), alternatives: d.alternatives })
+const choiceOf = (d: HcpDecision): Choice => ({ key: recordKey(d), session: d.session, title: d.title, ...(d.choice !== undefined ? { choice: d.choice } : {}), alternatives: d.alternatives })
 
 /** Only these two can answer multiple choice. */
 export const canRead = (judge: Judge): judge is 'jev' | 'gemini' => judge === 'jev' || judge === 'gemini'
@@ -220,7 +232,7 @@ export async function fileAgain($: Engine, decisions: readonly HcpDecision[], ju
   const path = await pathOf($, 'areas.json')
   let was: Record<string, string> = {}
   try {
-    was = JSON.parse(await $.fs.read(path)) as Record<string, string>
+    was = byRecordKey(JSON.parse(await $.fs.read(path)) as Record<string, string>, decisions)
   } catch {
     // Never filed before.
   }
