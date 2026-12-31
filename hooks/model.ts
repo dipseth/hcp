@@ -222,16 +222,16 @@ export const DECIDED_TOOL = {
 export const PIPELINE_TOOL = {
   name: 'pipeline',
   description:
-    'Decision pipelines you write as JSON specs: a model estimates (Jev yes/no questions), code decides (a gate with thresholds), the person corrects it later (a feedback edge). `describe` returns the contract, the registry and an example; `define` compiles a spec and saves it, or returns every problem to fix; `run` runs a saved one on an input; `list` lists them. scope "external" is for a decision in the task; scope "internal" proposes a challenger to how hcp chooses what to ask, which only runs in shadow.',
+    'Decision pipelines you write as JSON specs: a model estimates (Jev yes/no questions), code decides (a gate with thresholds), the person corrects it later (a feedback edge). `describe` returns the contract, the registry and an example; `define` compiles a spec and saves it, or returns every problem to fix; `run` runs a saved one on an input; `list` lists them; `trace` reads back why a past decision was judged as it was, and names the traces of the past answers it leaned on. scope "external" is for a decision in the task; scope "internal" proposes a challenger to how hcp chooses what to ask, which only runs in shadow.',
   inputSchema: {
     type: 'object',
     properties: {
-      action: { type: 'string', enum: ['describe', 'define', 'run', 'list'] },
+      action: { type: 'string', enum: ['describe', 'define', 'run', 'list', 'trace'] },
       scope: { type: 'string', enum: ['internal', 'external'] },
       spec: { type: 'object', description: 'define: the pipeline spec.' },
       questions: { type: 'object', description: 'define: question sets by name: { "<set>": { "<key>": { "type": "noul", "instructions": "..." } } }.' },
       routes: { type: 'object', description: 'define: routes by name for generate nodes: { "<route>": { "model": "haiku", "version": "1", "system": "...", "maxTokens": 300 } }.' },
-      name: { type: 'string', description: 'run: the saved pipeline id.' },
+      name: { type: 'string', description: 'run: the saved pipeline id. trace: a decision (`c3`, `d2`) or a trace id.' },
       input: { type: 'object', description: 'run: the pipeline input.' },
     },
     required: ['action'],
@@ -284,6 +284,7 @@ export type Extension = {
   reach: ReachTag[]
   /** Who estimates a call's reach when the rules can't tell. */
   judge: Judge
+  secondJudge: 'jev' | 'gemini' | undefined
   /** The person's own email addresses: a message to these alone reaches nobody else. */
   me: string[]
 }
@@ -295,10 +296,11 @@ type Layered = {
   labels: Labels
   reach: ReachTag[]
   judge: Judge
+  secondJudge: 'jev' | 'gemini' | undefined
   me: string[]
 }
 
-const base = (): Layered => ({ protocol: [], services: { ...SERVICES }, tools: {}, labels: { ...LABELS }, reach: [], judge: 'jev', me: [] })
+const base = (): Layered => ({ protocol: [], services: { ...SERVICES }, tools: {}, labels: { ...LABELS }, reach: [], judge: 'jev', me: [], secondJudge: undefined })
 
 let current = base()
 
@@ -311,6 +313,8 @@ export const labels = () => current.labels
 export const reachTags = () => current.reach
 
 export const judge = () => current.judge
+/** Asked beside the judge where a decision's area is filed; without it the judge reads twice. */
+export const secondJudge = () => (current.secondJudge === current.judge ? undefined : current.secondJudge)
 
 export const me = (): readonly string[] => current.me
 
@@ -323,6 +327,7 @@ export function applyExtensions(list: readonly Partial<Extension>[]) {
     Object.assign(next.labels, ext.labels)
     next.reach.unshift(...(ext.reach ?? []))
     if (ext.judge) next.judge = ext.judge
+    if (ext.secondJudge) next.secondJudge = ext.secondJudge
     next.me.push(...(ext.me ?? []))
     for (const [name, tweak] of Object.entries(ext.tools ?? {})) {
       const was = next.tools[name] ?? {}
@@ -411,6 +416,10 @@ export function parseExtension(json: string): { extension: Partial<Extension>; p
   if (raw.judge !== undefined) {
     if (JUDGES.includes(raw.judge as Judge)) extension.judge = raw.judge as Judge
     else problems.push('judge must be "jev", "gemini", "haiku" or "off"')
+  }
+  if (raw.secondJudge !== undefined) {
+    if (raw.secondJudge === 'jev' || raw.secondJudge === 'gemini') extension.secondJudge = raw.secondJudge
+    else problems.push('secondJudge must be "jev" or "gemini"')
   }
 
   return { extension, problems }

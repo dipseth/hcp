@@ -88,12 +88,17 @@ export type HcpReach = {
   scope?: string
 }
 
+/** A change to the tree of areas, put to the person by hcp itself: the answer changes the tree and never goes to Claude. */
+export type HcpAreaCard = { op: 'add' | 'merge' | 'drop'; name: string; what?: string; parent?: string; into?: string }
+
 export type HcpCard = {
   /** `c<n>` for asks and shares, `h<n>` for handoffs, `r<n>` for held calls; what Claude refers to. */
   id: string
   kind: 'ask' | 'handoff' | 'share' | 'reach'
   /** Reach: the held call. */
   reach?: HcpReach
+  /** Ask, from hcp itself: a new kind of choice, or two to fold together. */
+  area?: HcpAreaCard
   /** The tool call that posted it, or the Bash call whose failure raised it. */
   toolUseId?: string
   /** The subagent whose call raised it; its notes go to that loop. */
@@ -255,9 +260,12 @@ export type HcpDecision = {
   evidence?: string[]
   /**
    * What each surface pipeline would have done, by pipeline id: the champion and
-   * any challenger. `wanted`: the pipeline's own verdict when the floor overrode it.
+   * any challenger. `wanted`: the pipeline's own verdict when the floor overrode it. By area:
+   * the `area` two readings agree on, or `poor` when they don't, under the `tree` of that version.
    */
-  shadow?: Record<string, { verdict: string; reason: string; runId?: string; wanted?: string }>
+  shadow?: Record<string, { verdict: string; reason: string; runId?: string; wanted?: string; area?: string; poor?: true; tree?: string }>
+  /** `family/leaf` (hooks/areas.ts), as last filed in ~/.claude/hcp/areas.json: it outranks the shadow run's own. */
+  area?: string
 }
 
 export type HcpMode = 'pairing' | 'heads-down' | 'away' | 'rest'

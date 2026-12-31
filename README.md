@@ -131,6 +131,7 @@ hcp reads `~/.claude/hcp.json` at session start, or the files in `HCP_EXTENSIONS
 
 - **me**: your own email addresses. A message to these alone isn't held.
 - **judge**: `jev`, `gemini`, `haiku` or `off`. The first two fall back to haiku.
+- **secondJudge**: `jev` or `gemini`, asked beside the judge when hcp files a choice by [area](docs/pipelines.md#how-areas-grow). Each choice's title and options then go to it too. Unset, the judge reads twice.
 - **reach**: a tool name (`*` matches anything) or `bash:<regex>`, and its level. It beats the built-in rules and the judge.
 - **protocol**: lines added to what Claude is told.
 - **services**: logins whose failure raises a handoff. `pattern` matches the failed output, and `verify` is a read-only command that passes once the login works. `"runnable": true` lets the card start `fix` itself.

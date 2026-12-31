@@ -8,9 +8,26 @@ import type { EngineInterface } from 'claude-code'
 
 import type { HcpDecision } from '../types'
 import type { InterruptNote } from './reach'
-import { appendJsonl, appendLedger, decidePort, generatePort, ROUTES, scoresPort, tracerFor } from './ports'
+import { appendJsonl, appendLedger, decidePort, generatePort, readTrace, ROUTES, scoresPort, tracerFor } from './ports'
 import type { Frame, Judge, Judged, Route } from './ports'
-import { SURFACE_SPEC, compileSpec, hcpRegistry, isResolved, surfaceFrame, surfaceTags, surfacedRight, withFloor } from './surface'
+import { agreedArea, areaOptions, areaQuestion, areasVersion, familyOf, isPoorFit, readingOf } from './areas'
+import { canRead, readPort } from './grow'
+import {
+  AREAS_ID,
+  AREAS_SPEC,
+  SURFACE_SPEC,
+  areaOf,
+  areasFrame,
+  compileSpec,
+  hcpRegistry,
+  isFact,
+  isResolved,
+  surfaceFrame,
+  surfaceTags,
+  surfacedRight,
+  traceOf,
+  withFloor,
+} from './surface'
 import { describeRegistry, renderPipelineSvg, runPipeline, submitFeedback } from './vendor/dp.js'
 import type { JevQuestion, Pipeline, PipelinePorts, RunRecord } from './vendor/dp.js'
 
@@ -33,8 +50,24 @@ type Loaded = SavedPipeline & { pipeline: Pipeline }
 let history: HcpDecision[] = []
 let sessionDecisions: () => readonly HcpDecision[] = () => []
 let recentInterrupts: () => readonly InterruptNote[] = () => []
-const registry = hcpRegistry(() => [...history, ...sessionDecisions()])
+/** Every past decision as it was last filed: ~/.claude/hcp/areas.json, by `session:id`. */
+let filed: Record<string, string> = {}
+const withArea = (d: HcpDecision): HcpDecision => {
+  const area = filed[`${d.session}:${d.id}`]
+
+  return area === undefined || d.area === area ? d : { ...d, area }
+}
+
+/** Decisions filed again under a changed tree: every record by area reads this from here on. */
+export function useFiled(areas: Record<string, string>) {
+  filed = areas
+  history = history.map(({ area: _, ...d }) => withArea(d))
+}
+
+const registry = hcpRegistry(() => [...history, ...sessionDecisions().map(withArea)])
 const champion = compileSpec(SURFACE_SPEC, registry).pipeline!
+/** hcp's own challenger: the record kept by area (hooks/areas.ts). */
+const byArea = compileSpec(AREAS_SPEC, registry).pipeline!
 const saved = new Map<string, Loaded>()
 
 /** Where the surface frame reads the project's recent interrupts from. */
@@ -55,13 +88,13 @@ async function dirOf($: Engine, sub: string) {
 export const relabelled = (d: HcpDecision): HcpDecision =>
   d.source === 'ask' && d.choice === undefined && d.outcome === 'overrode' ? { ...d, outcome: 'picked' } : d
 
-/** The last 30 days of the ledger's decision rows, and the pipelines Claude saved. */
-export async function loadHistory($: Engine) {
+/** The decision rows of some of the ledger's files, the newest state of each, by `session:id`. */
+async function readDecisions($: Engine, pick: (files: string[]) => string[]): Promise<Map<string, HcpDecision>> {
   const byId = new Map<string, HcpDecision>()
   try {
     const dir = await dirOf($, 'ledger')
-    const files = (await $.fs.list(dir)).map(f => f.name).filter(n => n.endsWith('.jsonl')).sort().slice(-30)
-    for (const name of files) {
+    const files = (await $.fs.list(dir)).map(f => f.name).filter(n => n.endsWith('.jsonl')).sort()
+    for (const name of pick(files)) {
       for (const line of (await $.fs.read(`${dir}/${name}`)).split('\n')) {
         if (!line.includes('"type":"decision"')) continue
         try {
@@ -75,7 +108,25 @@ export async function loadHistory($: Engine) {
   } catch {
     // No ledger yet.
   }
-  history = [...byId.values()].slice(-1000)
+
+  return byId
+}
+
+/** Every decision the ledger holds, however old, and this session's: a rare kind of choice takes months to show. */
+export async function everyDecision($: Engine): Promise<HcpDecision[]> {
+  return latest([...(await readDecisions($, files => files)).values(), ...sessionDecisions()]).map(withArea)
+}
+
+/** The ledger's last 30 files of decisions, and the pipelines Claude saved. */
+export async function loadHistory($: Engine) {
+  const byId = await readDecisions($, files => files.slice(-30))
+  try {
+    filed = JSON.parse(await $.fs.read(await dirOf($, 'areas.json'))) as Record<string, string>
+  } catch {
+    // Never filed again: decisions count as the challenger filed them.
+    filed = {}
+  }
+  history = [...byId.values()].slice(-1000).map(withArea)
   saved.clear()
   for (const scope of ['internal', 'external'] as const) {
     try {
@@ -93,7 +144,7 @@ export async function loadHistory($: Engine) {
 }
 
 /** Every decision hcp remembers, the newest state of each: this session's and the ledger's last 30 days. */
-export const pastDecisions = (): HcpDecision[] => latest([...history, ...sessionDecisions()])
+export const pastDecisions = (): HcpDecision[] => latest([...history, ...sessionDecisions().map(withArea)])
 
 /** The decide frame for spec pipelines: the surface set is hcp's own; others are the pipeline's saved wording. */
 const specFrame =
@@ -104,6 +155,7 @@ const specFrame =
 
       return surfaceFrame(request.input as HcpDecision, items, recentInterrupts())
     }
+    if (request.questions === 'hcp-areas') return areasFrame(request.input as HcpDecision, recentInterrupts())
 
     return { state: { input: request.input, from: request.from }, questions: questions[request.questions ?? ''] ?? {} }
   }
@@ -130,10 +182,27 @@ function specPorts(
   }
 }
 
+/**
+ * Where a decision is filed: the area its own run and a second reading agree
+ * on, or a poor fit, which counts in no record and joins the pile hooks/grow.ts
+ * looks through. With no second reading, the first one stands.
+ */
+async function fitOf($: Engine, d: HcpDecision, record: RunRecord | undefined, judge: Judge, second?: 'jev' | 'gemini'): Promise<{ area?: string; poor?: true; tree: string }> {
+  const tree = areasVersion()
+  const first = readingOf(record?.nodes.find(n => n.id === 'judge')?.distributions?.area)
+  if (first === undefined || !canRead(judge)) return { tree }
+  const again = await readPort($, judge, second)(1, { title: d.title, ...(d.choice !== undefined ? { choice: d.choice } : {}), alternatives: d.alternatives }, { area: areaQuestion() })
+  const other = readingOf(again.area, areaOptions()) ?? first
+  if (isPoorFit(first, other)) return { tree, poor: true }
+
+  return { tree, area: agreedArea(first, other)! }
+}
+
 /** The champion and every internal challenger, each on the same decision; nothing they say changes behaviour. */
-export async function shadow($: Engine, decision: HcpDecision, judge: Judge): Promise<HcpDecision['shadow']> {
+export async function shadow($: Engine, decision: HcpDecision, judge: Judge, second?: 'jev' | 'gemini'): Promise<HcpDecision['shadow']> {
   const arms: [string, Pipeline, SavedPipeline['questions']][] = [
     ['hcp-surface', champion, {}],
+    [AREAS_ID, byArea, {}],
     ...[...saved.values()].filter(s => s.scope === 'internal').map(s => [s.spec.id, s.pipeline, s.questions] as [string, Pipeline, SavedPipeline['questions']]),
   ]
   const out: NonNullable<HcpDecision['shadow']> = {}
@@ -143,10 +212,11 @@ export async function shadow($: Engine, decision: HcpDecision, judge: Judge): Pr
     try {
       const ports = specPorts($, judge, judged, { questions, routes: {}, spec: { id } }, r => void (record = r), 'surface')
       // What happened (asked or decided alone, the reach), beside the route tag that says what this pipeline would do.
-      const ran = await runPipeline(pipeline, decision, ports, { tags: surfaceTags(decision) })
-      const verdict = ran.output as { verdict?: string; reason?: string }
+      const ran = await runPipeline(pipeline, decision, ports, { tags: [...surfaceTags(decision), ...(id === AREAS_ID ? [`areas:${areasVersion()}`] : [])] })
+      const verdict = ran.output as { verdict?: string; reason?: string; evidence?: { area?: string } }
+      const fit = id === AREAS_ID ? await fitOf($, decision, record, judge, second) : {}
       // No tracer, no run id: the run key names the run for its feedback. The floor has the last word.
-      out[id] = withFloor(decision, { verdict: verdict.verdict ?? ran.route, reason: verdict.reason ?? '', runId: ran.runId ?? ran.runKey })
+      out[id] = withFloor(decision, { verdict: verdict.verdict ?? ran.route, reason: verdict.reason ?? '', runId: ran.runId ?? ran.runKey, ...fit })
       void appendLedger($, { type: 'shadow', decisionId: decision.id, session: decision.session, pipeline: id, ...out[id], judgedBy: judged.by, record })
     } catch (error) {
       void appendLedger($, { type: 'shadow-failed', decisionId: decision.id, pipeline: id, error: String((error as Error).message).slice(0, 200) })
@@ -159,10 +229,11 @@ export async function shadow($: Engine, decision: HcpDecision, judge: Judge): Pr
 /** The person's answer, as evidence: the record is kept, and each shadow run learns whether it surfaced right. */
 export async function resolved($: Engine, decision: HcpDecision) {
   void appendLedger($, { type: 'decision', decision })
+  if (isFact(decision)) return
   for (const [id, s] of Object.entries(decision.shadow ?? {})) {
     const right = surfacedRight(s.verdict, decision.outcome)
     if (right === undefined || !s.runId) continue
-    const pipeline = id === 'hcp-surface' ? champion : saved.get(id)?.pipeline
+    const pipeline = id === 'hcp-surface' ? champion : id === AREAS_ID ? byArea : saved.get(id)?.pipeline
     if (!pipeline) continue
     void submitFeedback(
       pipeline,
@@ -174,12 +245,13 @@ export async function resolved($: Engine, decision: HcpDecision) {
 
 /** How each surface pipeline would have done against what the person really did, and how much attention the answers carried. */
 export function shadowReport(decisions: readonly HcpDecision[]): string {
-  const all = latest([...history, ...decisions])
+  const all = latest([...history, ...decisions.map(withArea)])
   const ids = new Set(all.flatMap(d => Object.keys(d.shadow ?? {})))
   if (ids.size === 0) return 'No decisions recorded yet: give mcp__hcp__ask a `kind`, or record choices with mcp__hcp__decided.'
   const lines = [`${all.length} decisions recorded (${decisions.length} this session).`]
   for (const id of ids) {
-    const runs = all.filter(d => d.shadow?.[id])
+    // A changed tree starts its score again.
+    const runs = all.filter(d => d.shadow?.[id] && (id !== AREAS_ID || d.shadow[id].tree === areasVersion()))
     const counts = { ask: 0, tell: 0, log: 0 } as Record<string, number>
     let right = 0
     let judged = 0
@@ -190,7 +262,7 @@ export function shadowReport(decisions: readonly HcpDecision[]): string {
       const s = d.shadow![id]!
       counts[s.verdict] = (counts[s.verdict] ?? 0) + 1
       if (s.wanted) floored++
-      const ok = surfacedRight(s.verdict, d.outcome)
+      const ok = isFact(d) ? undefined : surfacedRight(s.verdict, d.outcome)
       if (ok === undefined) continue
       judged++
       if (ok) right++
@@ -205,9 +277,72 @@ export function shadowReport(decisions: readonly HcpDecision[]): string {
           : ' None resolved yet.'),
     )
   }
-  lines.push(...attentionReport(all))
+  lines.push(...areaReport(all), ...attentionReport(all))
 
   return lines.join('\n')
+}
+
+/** The person's record by area: how often Claude's call was kept in each family, and in its leaves. */
+export function areaReport(all: readonly HcpDecision[]): string[] {
+  const scored = all.filter(d => areaOf(d) !== undefined && isResolved(d) && !isFact(d))
+  if (scored.length === 0) return []
+  const kept = (list: readonly HcpDecision[]) => `${list.filter(d => d.outcome === 'took' || d.outcome === 'agreed').length}/${list.length}`
+  const groups = (list: readonly HcpDecision[], key: (d: HcpDecision) => string) => {
+    const by = new Map<string, HcpDecision[]>()
+    for (const d of list) by.set(key(d), [...(by.get(key(d)) ?? []), d])
+
+    return [...by].sort((a, b) => b[1].length - a[1].length)
+  }
+
+  return [
+    `By area (Claude's call kept, of ${scored.length} answered):`,
+    ...groups(scored, d => familyOf(areaOf(d)!)).map(([family, list]) => {
+      const leaves = groups(list, d => areaOf(d)!.split('/')[1] ?? 'unsure').map(([leaf, of]) => `${leaf} ${kept(of)}`)
+
+      return `- ${family}: ${kept(list)} (${leaves.join(', ')})`
+    }),
+  ]
+}
+
+const clipJson = (value: unknown, max: number) => {
+  const text = typeof value === 'string' ? value : (JSON.stringify(value) ?? '')
+
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`
+}
+
+/** A past run by its id, from the ledger: what is left when Langfuse has dropped the trace. */
+async function ledgerRun($: Engine, runId: string): Promise<string | undefined> {
+  const dir = await dirOf($, 'ledger')
+  const files = (await $.fs.list(dir).catch(() => [])).map(f => f.name).filter(n => n.endsWith('.jsonl')).sort().reverse()
+  for (const name of files) {
+    for (const line of (await $.fs.read(`${dir}/${name}`)).split('\n')) {
+      if (!line.includes(runId) || line.includes('"type":"decision"') || line.includes('"type":"score"')) continue
+      try {
+        const row = JSON.parse(line) as { runId?: string; pipeline?: string; verdict?: string; reason?: string; record?: RunRecord }
+        if (row.runId !== runId) continue
+        const nodes = (row.record?.nodes ?? []).filter(n => !n.skipped).map(n => `  ${n.id}${n.branch ? ` → ${n.branch}` : ''}${n.distributions ? ` ${clipJson(n.distributions, 400)}` : ''}`)
+
+        return [`${row.pipeline} → ${row.verdict} (${row.reason}), from the ledger: Langfuse no longer has it, or isn't set up.`, ...nodes].join('\n')
+      } catch {
+        // A torn line is skipped.
+      }
+    }
+  }
+
+  return undefined
+}
+
+/** A decision's trace, by its id (`c3`, `d2`: this session's first) or by a run id from another trace's `like` list. */
+async function traceText($: Engine, name: string): Promise<string> {
+  const decision = [...sessionDecisions()].reverse().find(d => d.id === name) ?? [...history].reverse().find(d => d.id === name)
+  const runId = decision ? traceOf(decision) : name
+  if (runId === undefined) return `${name} has no trace: Langfuse wasn't set up when it was made. Its record is in ~/.claude/hcp/ledger.`
+  const trace = await readTrace($, runId)
+  if (trace) {
+    return [trace.url, ...trace.nodes.filter(n => !n.name.startsWith('pipeline:')).map(n => `  ${n.name}: ${clipJson(n.output, 600)}`)].join('\n')
+  }
+
+  return (await ledgerRun($, runId)) ?? `No run ${name} in Langfuse or the ledger.`
 }
 
 /** The newest record of each decision: a Fine turned Disagree is written twice. */
@@ -283,7 +418,7 @@ Tags make runs findable in Langfuse: top-level \`tags\` are templates over the i
 scope "internal": a challenger to how hcp surfaces decisions (input: a decision { kind, title, choice, alternatives, reversible, reach, repo, session }; branches must be ask, tell, log, and each branch's derive node returns { verdict, reason }). It only ever runs in shadow beside the champion until a trial supports it. A fixed floor sits under every surface pipeline: a decision marked reversible: false or reach shared/notifies is asked whatever the pipeline says, so don't spend nodes on that.
 scope "external": a pipeline for the person's task; run it with action "run".`
 
-/** The `mcp__hcp__pipeline` tool: describe, define, run, list. */
+/** The `mcp__hcp__pipeline` tool: describe, define, run, list, trace. */
 export async function pipelineTool($: Engine, input: Record<string, unknown>, judge: Judge): Promise<string> {
   const action = input.action
   if (action === 'describe') {
@@ -296,13 +431,15 @@ export async function pipelineTool($: Engine, input: Record<string, unknown>, ju
   if (action === 'list') {
     const rows = [...saved.values()].map(s => `- ${s.spec.id} (${s.scope}), ${Object.keys(s.spec.nodes as object).length} nodes`)
 
-    return rows.length > 0 ? rows.join('\n') : 'No pipelines saved yet. The champion hcp-surface always runs in shadow.'
+    return rows.length > 0 ? rows.join('\n') : 'No pipelines saved yet. The champion hcp-surface and hcp-surface-areas always run in shadow.'
   }
+  if (action === 'trace') return traceText($, String(input.name ?? ''))
   if (action === 'define') {
     const scope = input.scope === 'internal' ? 'internal' : 'external'
     const spec = input.spec as SavedPipeline['spec'] | undefined
     if (!spec || typeof spec.id !== 'string') return 'define needs `spec` with an `id`.'
     if (spec.id === 'hcp-surface') return 'hcp-surface is the champion: give a challenger its own id.'
+    if (spec.id === AREAS_ID) return `${AREAS_ID} is hcp's own challenger: give yours its own id.`
     const routes = (input.routes ?? {}) as Record<string, Route>
     const bad = Object.entries(routes).filter(([, r]) => r.model !== 'haiku' && r.model !== 'sonnet')
     if (bad.length > 0) return `Routes may use haiku or sonnet only: ${bad.map(([k]) => k).join(', ')}.`
@@ -346,5 +483,5 @@ export async function pipelineTool($: Engine, input: Record<string, unknown>, ju
     return [`${name} → ${ran.route}, judged by ${judged.by}, $${(record?.cost_usd ?? 0).toFixed(6)}`, ...nodes, `Output: ${JSON.stringify(ran.output)}`].join('\n')
   }
 
-  return 'action must be describe, define, run or list.'
+  return 'action must be describe, define, run, list or trace.'
 }
