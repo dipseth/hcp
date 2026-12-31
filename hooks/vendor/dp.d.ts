@@ -136,6 +136,22 @@ export const submitFeedback: (
   ports: PipelinePorts,
 ) => Promise<{ scored: boolean; warnings: string[] }>
 
+export type DiscoveredQuestion = { name: string; kind: 'intensity' | 'presence'; question: string; round: number }
+export type DiscoverAction = { op: 'add' | 'revise' | 'drop'; target: string; name: string; kind: 'intensity' | 'presence'; question: string }
+export type DiscoverRow = { id: string; group: string; label: number; base: number[]; text: string }
+/** The question loop: an author suggests, `answer` answers for every row, a small model learns, and the worst-predicted rows go back. */
+export const discoverFeatures: (options: {
+  rows: DiscoverRow[]
+  baseNames: string[]
+  ports: {
+    author: (request: { round: number; accepted: DiscoveredQuestion[]; examples: string; feedback: string; maxActions: number }) => Promise<DiscoverAction[]>
+    answer: (rows: DiscoverRow[], questions: DiscoveredQuestion[]) => Promise<Record<string, number[][]>>
+  }
+  rounds?: number
+  examples?: number
+  maxActions?: number
+}) => Promise<{ accepted: DiscoveredQuestion[]; answers: Record<string, number[][]> }>
+
 export const JEV_MODEL: string
 export const JEV_ENDPOINT: string
 

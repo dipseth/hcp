@@ -196,6 +196,28 @@ export function decidePort($: Engine, judge: Judge, judged: Judged, frame: Frame
   }
 }
 
+const RETRY_MS = 1500
+
+/**
+ * One judge's answers and nobody else's, for work over many decisions: a miss
+ * is tried twice more, then left out. It never falls back to haiku, which
+ * would be asked hundreds of times over.
+ */
+export async function askOne($: Engine, who: 'jev' | 'gemini', state: unknown, questions: Record<string, JevQuestion>): Promise<Record<string, number[]>> {
+  for (let tries = 0; tries < 3; tries++) {
+    if (tries > 0) await new Promise<void>(resolve => void $.clock.after(RETRY_MS * tries, resolve))
+    try {
+      const result = who === 'jev' ? await jevDecide($, state, questions) : await geminiDecide($, state, questions)
+
+      return inAskedOrder(result, questions).distributions
+    } catch {
+      // Tried again, or left out.
+    }
+  }
+
+  return {}
+}
+
 /** A route a generate node (or hcp itself) asks a model to write through. */
 export type Route = { model: string; version: string; system: string; maxTokens: number }
 

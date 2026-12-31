@@ -64,6 +64,28 @@ You kept Claude's call on 78% of those 105 anyway, so this doesn't show that it 
 
 `node build/backfill-areas.ts both` files past decisions into `~/.claude/hcp/areas.json`, keeping only what Jev and Gemini agree on. It sends each decision's title and options to both; name one judge to use only that one.
 
+### How areas grow
+
+Each decision gets two readings: the judge's, and a second one. When either is unsure of the family, or they name different ones, it is a **poor fit**. It is asked as usual, counts in no record, and joins a pile.
+
+1. **Look.** Ten new poor fits start one, in the background and only in pairing mode. `/hcp areas look` starts one now. It reads the newest 300 decisions in the whole ledger.
+2. **Suggest.** decision-pipeline's question loop runs for two rounds: Claude (sonnet) writes yes/no questions that each name a missing kind, the judge answers them for every decision, and the worst misses go back to Claude.
+3. **Test.** The loop is good at ideas and poor at judging them, so each of the best is put in the tree and everything is filed again, four at most per look. To pass:
+   - both readings put at least 8 decisions there, from at least 3 sessions
+   - they agree on at least 70% of what either puts there
+   - there are at least 5 fewer poor fits
+   - none of the invented cases ([`hooks/area-cases.ts`](../hooks/area-cases.ts)) leaves its family
+4. **Ask.** What passes comes to you on a card. It goes under the family most of its decisions came from, or becomes its own family when none supplied over half. Write `family/kind` in the note to rename it. Claude isn't told.
+5. **File again.** Your answer changes the tree in `~/.claude/hcp/areas-local.json`, files every past decision under it, and restarts the shadow score.
+
+What falls short but drew at least 3 decisions waits, and the nearest two are tested again next time. A kind you turn down isn't suggested again. A look also offers to fold two kinds together when the readings swap them on 30% of their choices (5 at least), and to drop one you added that got under 3 choices in 90 days. `/hcp areas` shows the tree, the pile and what is waiting.
+
+The pass marks were set by hand before the first test and haven't been tuned. On 2026-12-31, over 218 decisions with 43 poor fits, nothing passed. The nearest was `troubleshoot`: 7 decisions of the 8, and 64% agreement of the 70%. Every look so far has suggested some form of it, but how many decisions it draws depends on the wording (1 to 7).
+
+**The second reading** is the same judge with the options in reverse, so nothing goes anywhere new. It is a weak check. Set `"secondJudge": "gemini"` (or `"jev"`) in `hcp.json` for a real one: each decision's title and options then go to that service too.
+
+`node build/look-areas.ts both` runs a look from the command line and saves nothing.
+
 ## Pipelines Claude writes
 
 `mcp__hcp__pipeline` takes JSON specs: `describe` returns the contract and an example, `define` compiles and saves one or returns every problem, `run` and `list` do what they say, and `trace` shows why a past decision was judged as it was. An **external** pipeline serves your task. An **internal** one challenges `hcp-surface` and runs beside it in shadow.

@@ -159,8 +159,8 @@ export function evidenceOf(decision: HcpDecision, items: readonly HcpDecision[],
 
 export const AREAS_ID = 'hcp-surface-areas'
 
-/** A decision's area: as the challenger filed it when it was made, else as build/backfill-areas.ts did later. */
-export const areaOf = (d: Pick<HcpDecision, 'area' | 'shadow'>): string | undefined => d.shadow?.[AREAS_ID]?.area ?? d.area
+/** A decision's area: as it was last filed again (~/.claude/hcp/areas.json), else as the challenger filed it when it was made. */
+export const areaOf = (d: Pick<HcpDecision, 'area' | 'shadow'>): string | undefined => d.area ?? d.shadow?.[AREAS_ID]?.area
 
 /** Whether it asked the person for a fact: no call of Claude's to keep or override, so it scores no pipeline. */
 export const isFact = (d: Pick<HcpDecision, 'area' | 'shadow'>) => familyOf(areaOf(d) ?? '') === FACTS

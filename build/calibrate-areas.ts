@@ -1,15 +1,14 @@
 // Files the labelled choices (invented ones: the repo is public) under hcp's
 // areas with both judges, so neither one's habits set the wording alone.
-//   node build/calibrate-areas.ts [tests/fixtures/areas.json]
+//   node build/calibrate-areas.ts
 
-import { readFileSync } from 'node:fs'
-
+import './load.ts'
+import { AREA_CASES as rows } from '../hooks/area-cases.ts'
 import { areaQuestion, familyOf, placeOf } from '../hooks/areas.ts'
-import { askJudge, pooled } from './judges.ts'
+import { askJudge } from './judges.ts'
 import type { JudgeName } from './judges.ts'
 
-type Row = { area: string; title: string; choice?: string; alternatives: string[] }
-const rows = JSON.parse(readFileSync(process.argv[2] ?? 'tests/fixtures/areas.json', 'utf8')) as Row[]
+const { pooled } = await import('../hooks/growth.ts')
 const file = (who: JudgeName) =>
   pooled(rows, 8, async ({ title, choice, alternatives }) => placeOf((await askJudge(who, { decision: { title, choice, alternatives } }, { area: areaQuestion() })).area))
 const [jev, gemini] = await Promise.all([file('jev'), file('gemini')])

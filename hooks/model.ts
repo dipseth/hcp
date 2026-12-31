@@ -284,6 +284,7 @@ export type Extension = {
   reach: ReachTag[]
   /** Who estimates a call's reach when the rules can't tell. */
   judge: Judge
+  secondJudge: 'jev' | 'gemini' | undefined
   /** The person's own email addresses: a message to these alone reaches nobody else. */
   me: string[]
 }
@@ -295,10 +296,11 @@ type Layered = {
   labels: Labels
   reach: ReachTag[]
   judge: Judge
+  secondJudge: 'jev' | 'gemini' | undefined
   me: string[]
 }
 
-const base = (): Layered => ({ protocol: [], services: { ...SERVICES }, tools: {}, labels: { ...LABELS }, reach: [], judge: 'jev', me: [] })
+const base = (): Layered => ({ protocol: [], services: { ...SERVICES }, tools: {}, labels: { ...LABELS }, reach: [], judge: 'jev', me: [], secondJudge: undefined })
 
 let current = base()
 
@@ -311,6 +313,8 @@ export const labels = () => current.labels
 export const reachTags = () => current.reach
 
 export const judge = () => current.judge
+/** Asked beside the judge where a decision's area is filed; without it the judge reads twice. */
+export const secondJudge = () => (current.secondJudge === current.judge ? undefined : current.secondJudge)
 
 export const me = (): readonly string[] => current.me
 
@@ -323,6 +327,7 @@ export function applyExtensions(list: readonly Partial<Extension>[]) {
     Object.assign(next.labels, ext.labels)
     next.reach.unshift(...(ext.reach ?? []))
     if (ext.judge) next.judge = ext.judge
+    if (ext.secondJudge) next.secondJudge = ext.secondJudge
     next.me.push(...(ext.me ?? []))
     for (const [name, tweak] of Object.entries(ext.tools ?? {})) {
       const was = next.tools[name] ?? {}
@@ -411,6 +416,10 @@ export function parseExtension(json: string): { extension: Partial<Extension>; p
   if (raw.judge !== undefined) {
     if (JUDGES.includes(raw.judge as Judge)) extension.judge = raw.judge as Judge
     else problems.push('judge must be "jev", "gemini", "haiku" or "off"')
+  }
+  if (raw.secondJudge !== undefined) {
+    if (raw.secondJudge === 'jev' || raw.secondJudge === 'gemini') extension.secondJudge = raw.secondJudge
+    else problems.push('secondJudge must be "jev" or "gemini"')
   }
 
   return { extension, problems }

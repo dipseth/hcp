@@ -10,16 +10,22 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 
-import { areaQuestion, familyOf, placeOf } from '../hooks/areas.ts'
+import './load.ts'
+import { AREAS, areaQuestion, familyOf, placeOf, useAreas, withLocal } from '../hooks/areas.ts'
+import type { LocalAreas } from '../hooks/areas.ts'
 import type { HcpDecision } from '../types/index.d.ts'
-import { askJudge, pooled } from './judges.ts'
+import { askJudge } from './judges.ts'
 import type { JudgeName } from './judges.ts'
+
+const { pooled } = await import('../hooks/growth.ts')
 
 const args = process.argv.slice(2)
 const who = args.find(a => !a.startsWith('--')) ?? 'jev'
 if (!['jev', 'gemini', 'both'].includes(who)) throw new Error('usage: backfill-areas.ts [jev|gemini|both] [--dry]')
 const judges: JudgeName[] = who === 'both' ? ['jev', 'gemini'] : [who as JudgeName]
 const root = `${homedir()}/.claude/hcp`
+// The person's own tree, when they have changed it.
+if (existsSync(`${root}/areas-local.json`)) useAreas(withLocal(AREAS, { added: [], merged: {}, ...(JSON.parse(readFileSync(`${root}/areas-local.json`, 'utf8')) as Partial<LocalAreas>) }))
 const byKey = new Map<string, HcpDecision>()
 for (const name of readdirSync(`${root}/ledger`).filter(n => n.endsWith('.jsonl')).sort()) {
   for (const line of readFileSync(`${root}/ledger/${name}`, 'utf8').split('\n')) {

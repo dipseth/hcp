@@ -7,7 +7,9 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 
 import type { HcpApproval, HcpCard, HcpDecision, HcpDelivery, HcpEvidence, HcpFit, HcpGrant, HcpLink, HcpLookBack, HcpMedia, HcpMode, HcpNext, HcpOutward, HcpParked, HcpScheduled, HcpTold } from '../types'
-import { bindInterrupts, bindSession, loadHistory, pastDecisions, pipelineTool, resolved, shadow, shadowReport } from './decide'
+import { bindInterrupts, bindSession, everyDecision, loadHistory, pastDecisions, pipelineTool, resolved, shadow, shadowReport, useFiled } from './decide'
+import { answerArea, areasText, fileAgain, loadAreas, lookForAreas } from './grow'
+import type { AreaProposal } from './grow'
 import {
   EVIDENCE_TOOL,
   LINK_COMMANDS,
@@ -96,6 +98,7 @@ import {
   formatLocal,
   heldText,
   judge,
+  secondJudge,
   markdownToHtml,
   markdownToPlain,
   me,
@@ -270,17 +273,83 @@ async function saveDecisions($: Engine, fn: (list: HcpDecision[]) => HcpDecision
 async function recordDecision($: Engine, fields: Omit<HcpDecision, 'session' | 'at' | 'outcome' | 'repo'>) {
   const decision: HcpDecision = { ...fields, session: sessionId, at: await $.clock.now(), outcome: 'pending', ...(repo ? { repo } : {}) }
   await saveDecisions($, list => [...list.filter(d => d.id !== decision.id), decision])
-  const run = shadow($, decision, judge())
+  const run = shadow($, decision, judge(), secondJudge())
     .then(verdicts => saveDecisions($, list => list.map(d => (d.id === decision.id ? { ...d, shadow: verdicts } : d))))
     .catch(() => undefined)
     .then(() => {
       const made = liveDecisions.find(d => d.id === decision.id)
       if (made?.outcome === 'pending') return appendLedger($, { type: 'decision', decision: made })
     })
-    .finally(() => shadowing.delete(decision.id))
+    .finally(() => {
+      shadowing.delete(decision.id)
+      void growAreas($).catch(() => undefined)
+    })
   shadowing.set(decision.id, run)
 
   return decision
+}
+
+let isGrowing = false
+
+/**
+ * Looks for kinds of choice the tree of areas is missing, once enough fit
+ * nowhere (or when asked), and puts what passed its test on a card. Quiet in
+ * every mode but pairing: the pile keeps until then.
+ */
+async function growAreas($: Engine, isAsked = false): Promise<string> {
+  if (isGrowing) return 'Already looking.'
+  if (!isAsked && (!isAttended || (await read($, mode)) !== 'pairing')) return ''
+  isGrowing = true
+  try {
+    const found = await lookForAreas($, { judge: judge(), second: secondJudge(), decisions: pastDecisions(), every: () => everyDecision($), isAsked })
+    if (found === undefined) return 'No look: it needs Jev or Gemini as the judge, and no other session looking.'
+    for (const proposal of found.proposals) await postAreaCard($, proposal)
+    const { read: n, poor, trials } = found.growth
+
+    return [
+      `Read ${n} choices; ${poor} fit no family well.`,
+      ...trials.map(t => `- ${t.name} (${t.what}): ${t.missed.length === 0 ? 'passed, on a card' : `not yet: ${t.missed.join('; ')}`}`),
+      ...(trials.length === 0 ? ['Nothing worth testing came up.'] : []),
+    ].join('\n')
+  } finally {
+    isGrowing = false
+  }
+}
+
+async function postAreaCard($: Engine, { title, detail, draft, options, recommended, area }: AreaProposal) {
+  const open = (await read($, cards)).some(c => c.status === 'open' && c.area?.op === area.op && c.area.name === area.name)
+  if (open) return
+  await postCard($, { ...blank, kind: 'ask', title, detail, ...(draft ? { draft } : {}), options, picked: [recommended], area })
+}
+
+/** The answer to one of hcp's own cards about the tree: it changes the tree, and Claude is never told. */
+async function answerAreaCard($: Engine, card: HcpCard, note: string) {
+  const pick = card.picked[0]
+  if (pick === undefined || card.area === undefined) {
+    $.ui.toast('Pick an option first.')
+
+    return
+  }
+  const answeredAt = await $.clock.now()
+  const kind = await answerArea($, card.area, pick, note)
+  await patchCard($, card.id, c => ({ ...c, note, status: 'answered', delivery: 'nntr', answer: kind ?? 'no change', progress: undefined, answeredAt }))
+  drafts.delete(card.id)
+  await refreshStatus($)
+  if (kind === undefined) {
+    $.ui.toast('The areas stay as they are.')
+
+    return
+  }
+  $.ui.toast('Areas changed. Filing past choices again.')
+  void everyDecision($)
+    .then(decisions => fileAgain($, decisions, judge(), secondJudge()))
+    .then(areas => {
+      if (areas === undefined) return
+      useFiled(areas)
+      const n = Object.values(areas).filter(a => a === kind || a.startsWith(`${kind}/`)).length
+      $.ui.toast(`Filed again: ${n} past choices under ${kind}.`)
+    })
+    .catch(() => $.ui.toast('Some past choices could not be filed again; /hcp areas look tries later.'))
 }
 
 type Resolution = Pick<HcpDecision, 'picked' | 'answeredMs' | 'change' | 'note' | 'via'>
@@ -594,6 +663,7 @@ async function answerCard($: Engine, id: string, delivery: HcpDelivery, note?: s
     slideNotes: keptSlideNotes(card),
   }
   suffix += attachedText(attached)
+  if (card.area !== undefined) return answerAreaCard($, withNote, withNote.note)
 
   if (delivery === 'later' && card.kind === 'handoff') {
     const when = await later($)
@@ -2220,6 +2290,7 @@ export const register: Register = (on, options) => {
     void maybeBuildSteers($)
     liveDecisions = await read($, decisions)
     bindSession(() => liveDecisions)
+    await loadAreas($)
     await loadHistory($)
     await initObservability($)
     await loadParked($)
@@ -2239,7 +2310,7 @@ export const register: Register = (on, options) => {
       $.command.register({
         name: 'hcp',
         description: 'Open the HCP pane: cards waiting on you, quick replies, steers, mode',
-        argumentHint: '[pairing|heads-down|away|rest|phone|clear|shadow]',
+        argumentHint: '[pairing|heads-down|away|rest|phone|clear|shadow|areas]',
       }),
       $.command.register({
         name: 'nntr',
@@ -2610,6 +2681,8 @@ export const register: Register = (on, options) => {
       }
     }
     if (arg === 'shadow') return { text: shadowReport(liveDecisions) }
+    if (arg === 'areas') return { text: await areasText($, pastDecisions()) }
+    if (arg === 'areas look') return { text: await growAreas($, true) }
     if (arg === 'clear') {
       await update($, cards, list => list.filter(c => c.status === 'open'))
 

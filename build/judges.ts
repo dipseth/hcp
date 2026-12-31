@@ -54,19 +54,3 @@ export async function askJudge(who: JudgeName, state: unknown, questions: Record
     await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** tries))
   }
 }
-
-/** `fn` over `items`, at most `width` at a time. */
-export async function pooled<T, R>(items: readonly T[], width: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out: R[] = Array(items.length)
-  let at = 0
-  await Promise.all(
-    Array.from({ length: width }, async () => {
-      while (at < items.length) {
-        const mine = at++
-        out[mine] = await fn(items[mine]!)
-      }
-    }),
-  )
-
-  return out
-}

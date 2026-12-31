@@ -3,14 +3,16 @@
 // a record kept by slug never fills up. Here the judge files each decision
 // under one of a fixed few areas, `family/leaf`, from what is being decided.
 // The family is wide enough to hold a record; the leaf says when a narrower
-// one speaks against it. Imports nothing at run time, so the build scripts can load it.
+// one speaks against it. The tree grows from what fits nowhere: hooks/growth.ts.
 
+import { sha256Hex } from './vendor/dp.js'
 import type { JevQuestion } from './vendor/dp.js'
 
-type Family = { what: string; leaves: Record<string, string> }
+export type Family = { what: string; leaves: Record<string, string> }
+export type Areas = Record<string, Family>
 
 /** Reworded, the descriptions may file things differently: run build/calibrate-areas.ts, then build/backfill-areas.ts. */
-export const AREAS: Record<string, Family> = {
+export const AREAS: Areas = {
   design: {
     what: 'How something being built should work, look or be made',
     leaves: {
@@ -75,16 +77,73 @@ export const AREAS: Record<string, Family> = {
 /** Asked for a fact, the person isn't keeping or overriding a call of Claude's: such answers are no record of anything. */
 export const FACTS = 'report'
 
-/** The judge's option names, in the order its probabilities are kept: `family_leaf`. */
-export const AREA_OPTIONS: readonly string[] = Object.entries(AREAS).flatMap(([family, { leaves }]) => Object.keys(leaves).map(leaf => `${family}_${leaf}`))
+/** What the person has changed about the tree, in ~/.claude/hcp/areas-local.json: theirs, so it never leaves the machine. */
+export type LocalAreas = {
+  added: { family: string; leaf: string; what: string; at: number }[]
+  /** `family/leaf` → the one it was folded into. */
+  merged: Record<string, string>
+}
 
-export const areaQuestion = (): JevQuestion => ({
+export function withLocal(base: Areas, local: Pick<LocalAreas, 'added' | 'merged'>): Areas {
+  const out: Areas = Object.fromEntries(Object.entries(base).map(([family, { what, leaves }]) => [family, { what, leaves: { ...leaves } }]))
+  for (const { family, leaf, what } of local.added) {
+    out[family] ??= { what, leaves: {} }
+    out[family].leaves[leaf] = what
+  }
+  for (const from of Object.keys(local.merged)) {
+    const [family, leaf] = from.split('/') as [string, string]
+    if (out[family] === undefined) continue
+    delete out[family].leaves[leaf]
+    if (Object.keys(out[family].leaves).length === 0) delete out[family]
+  }
+
+  return out
+}
+
+let inForce: Areas = AREAS
+
+/** The tree every question and filing uses from here on. */
+export const useAreas = (areas: Areas) => void (inForce = areas)
+export const areasInForce = () => inForce
+
+/** Names one tree, wording included: runs judged under another one don't count toward this one's score. */
+export const areasVersion = (areas: Areas = inForce) => sha256Hex(JSON.stringify(areas)).slice(0, 8)
+
+/** The judge's option names, in the order its probabilities are kept: `family_leaf`. */
+export const areaOptions = (areas: Areas = inForce): string[] => Object.entries(areas).flatMap(([family, { leaves }]) => Object.keys(leaves).map(leaf => `${family}_${leaf}`))
+
+export const areaQuestion = (areas: Areas = inForce): JevQuestion => ({
   type: 'choice',
   instructions: 'What kind of choice is `decision`, going by what is being decided rather than the topic it is about?',
-  criteria: Object.fromEntries(Object.entries(AREAS).flatMap(([family, { leaves }]) => Object.entries(leaves).map(([leaf, what]) => [`${family}_${leaf}`, what]))),
+  criteria: Object.fromEntries(Object.entries(areas).flatMap(([family, { leaves }]) => Object.entries(leaves).map(([leaf, what]) => [`${family}_${leaf}`, what]))),
 })
 
+type Questions = Record<string, JevQuestion>
+
+/** Multiple-choice questions with their options in reverse: a second reading from the same judge, free of the order's pull. */
+export const flipped = (questions: Questions): Questions =>
+  Object.fromEntries(Object.entries(questions).map(([k, q]) => [k, q.type === 'choice' ? { ...q, criteria: Object.fromEntries(Object.entries(q.criteria as object).reverse()) } : q]))
+
+/** The answers to `flipped` questions, back in the order of the originals. */
+export const flipBack = (answers: Record<string, number[]>, questions: Questions): Record<string, number[]> =>
+  Object.fromEntries(Object.entries(answers).map(([k, p]) => [k, questions[k]?.type === 'choice' ? [...p].reverse() : p]))
+
 export const PLACE_THRESHOLDS = { leaf: 0.5, family: 0.6 }
+
+export const familyOf = (area: string) => area.split(/[/_]/)[0]!
+
+/** One judge's reading: its likeliest leaf, and the family its probabilities add up to most. */
+export type Reading = { leaf: string; leafP: number; family: string; familyP: number }
+
+export function readingOf(p: readonly number[] | undefined, options: readonly string[] = areaOptions()): Reading | undefined {
+  if (p === undefined || p.length !== options.length) return undefined
+  const sums: Record<string, number> = {}
+  options.forEach((option, at) => (sums[familyOf(option)] = (sums[familyOf(option)] ?? 0) + p[at]!))
+  const leafP = Math.max(...p)
+  const [family, familyP] = Object.entries(sums).sort((a, b) => b[1] - a[1])[0]!
+
+  return { leaf: options[p.indexOf(leafP)]!.replace('_', '/'), leafP, family, familyP }
+}
 
 /**
  * Where the judge's probabilities put a decision: `family/leaf` when one leaf
@@ -92,14 +151,15 @@ export const PLACE_THRESHOLDS = { leaf: 0.5, family: 0.6 }
  * else nowhere. A family needs no question of its own: it is the sum of its leaves.
  */
 export function placeOf(p: readonly number[] | undefined, t: Readonly<Record<string, number>> = PLACE_THRESHOLDS): string | undefined {
-  if (p?.length !== AREA_OPTIONS.length) return undefined
-  const sums: Record<string, number> = {}
-  AREA_OPTIONS.forEach((option, at) => (sums[familyOf(option)] = (sums[familyOf(option)] ?? 0) + p[at]!))
-  const best = AREA_OPTIONS[p.indexOf(Math.max(...p))]!
-  if (Math.max(...p) >= t.leaf!) return best.replace('_', '/')
-  const [family, sum] = Object.entries(sums).sort((a, b) => b[1] - a[1])[0]!
+  const r = readingOf(p)
+  if (r === undefined) return undefined
+  if (r.leafP >= t.leaf!) return r.leaf
 
-  return sum >= t.family! ? family : undefined
+  return r.familyP >= t.family! ? r.family : undefined
 }
 
-export const familyOf = (area: string) => area.split(/[/_]/)[0]!
+/** Two readings of one decision: a poor fit when either is unsure of the family, or they name different ones. */
+export const isPoorFit = (a: Reading, b: Reading) => a.familyP < PLACE_THRESHOLDS.family || b.familyP < PLACE_THRESHOLDS.family || a.family !== b.family
+
+/** What both readings agree on: the leaf, else the family, else nothing. */
+export const agreedArea = (a: Reading, b: Reading): string | undefined => (isPoorFit(a, b) ? undefined : a.leaf === b.leaf ? a.leaf : a.family)
