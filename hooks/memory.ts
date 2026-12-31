@@ -6,7 +6,7 @@
 
 import type { EngineInterface } from 'claude-code'
 
-import type { HcpParked } from '../types'
+import type { HcpParked, HcpTold } from '../types'
 import { splitFaded } from './pace'
 import { appendJsonl, appendLedger } from './ports'
 import type { AnswerRow, CallFacts } from './reach'
@@ -127,6 +127,33 @@ export async function changeParked($: Engine, project: string, now: number, fn: 
   if (dir !== undefined) await $.fs.write(parkedPath(dir, project), `${JSON.stringify(list, null, 2)}\n`)
 
   return list
+}
+
+/**
+ * What the person has told Claude, across projects. `since` is when hcp began
+ * to listen; `readTo` is how far it has read back through older interrupts.
+ */
+export type ToldFile = { told: HcpTold[]; since: number; readTo: number; readingAt?: number }
+
+const TOLD_FILE = 'told.json'
+
+/** Undefined where nothing was kept yet; a file that won't parse throws, so it is never written over. */
+export async function readTold($: Engine): Promise<ToldFile | undefined> {
+  const dir = await hcpDir($)
+  if (dir === undefined || !(await $.fs.exists(`${dir}/${TOLD_FILE}`))) return undefined
+  const file = JSON.parse(await $.fs.read(`${dir}/${TOLD_FILE}`)) as ToldFile
+  if (!Array.isArray(file.told)) throw new Error('not a list')
+
+  return file
+}
+
+/** Changes it from what is on disk now, since another session may have added to it. */
+export async function changeTold($: Engine, now: number, fn: (file: ToldFile) => ToldFile): Promise<ToldFile> {
+  const next = fn((await readTold($)) ?? { told: [], since: now, readTo: 0 })
+  const dir = await hcpDir($)
+  if (dir !== undefined) await $.fs.write(`${dir}/${TOLD_FILE}`, `${JSON.stringify(next, null, 2)}\n`)
+
+  return next
 }
 
 const PACE_FILE = 'pace.json'

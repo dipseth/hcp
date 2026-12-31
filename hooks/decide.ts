@@ -92,6 +92,9 @@ export async function loadHistory($: Engine) {
   }
 }
 
+/** Every decision hcp remembers, the newest state of each: this session's and the ledger's last 30 days. */
+export const pastDecisions = (): HcpDecision[] => latest([...history, ...sessionDecisions()])
+
 /** The decide frame for spec pipelines: the surface set is hcp's own; others are the pipeline's saved wording. */
 const specFrame =
   (questions: SavedPipeline['questions']): Frame =>

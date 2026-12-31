@@ -58,19 +58,29 @@ const SHARED_TOOLS: Record<string, string> = {
 // MCP servers that only ever act inside this session or editor.
 const LOCAL_SERVERS = /^mcp__(hcp|claude-vscode|plugin-authoring|context7)__/
 
-type BashRule = { re: RegExp; level?: ReachLevel; why: string }
+type BashRule = { re: RegExp; level?: ReachLevel; why: string; isLive?: (before: string) => boolean; isWeb?: boolean }
+
+// Words that run the command after them: past one, a mailer anywhere in the line counts.
+const WRAPPERS = /^(sudo|doas|env|nohup|time|timeout|xargs|exec|command|nice|stdbuf|parallel|watch|if|then|else|elif|do|while|until|!)$/
+
+/** Whether a mailer's name is the command being run, not an argument (`cd mail`, `git log --author mail`). `before` is its line up to it. */
+function runsMailer(before: string): boolean {
+  const words = (before.split(/[({`]/).pop() ?? '').split(/\s+/).filter(w => w && !/^\w+=/.test(w))
+
+  return words.length === 0 || WRAPPERS.test(words[0]!) || /^-exec(dir)?$/.test(words[words.length - 1]!)
+}
 
 // Matched against the command with its quoted text blanked, so `grep "gh issue comment"` is not one.
 const BASH_RULES: BashRule[] = [
   { re: /\bgh\s+(issue|pr)\s+(comment|create|review|close|reopen|merge|edit|ready)\b/, level: 'notifies', why: 'GitHub notifies the people watching it' },
   { re: /\bgh\s+release\s+create\b/, level: 'notifies', why: 'GitHub notifies the repo’s watchers' },
-  { re: /(^|[;&|]\s*|\s)(sendmail|mailx?|mutt|msmtp)\s/, level: 'notifies', why: 'sends an email' },
+  { re: /(?<=^|[;&|({`\s])(?:\/\S*\/)?(sendmail|mailx?|mutt|msmtp)(?=\s|\)|$)/, level: 'notifies', why: 'sends an email', isLive: runsMailer },
   { re: /hooks\.slack\.com|slack\.com\/api\/chat\.|discord(app)?\.com\/api\/webhooks|api\.telegram\.org|api\.twilio\.com/, level: 'notifies', why: 'posts to a chat' },
   { re: /\bgit\s+push\b/, level: 'shared', why: 'everyone with access to the remote sees it' },
   { re: /\b(npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bgh\s+(repo\s+create|gist\s+create)\b|\bvercel\b[^;&|]*--prod\b/, level: 'shared', why: 'publishes it for others' },
   { re: /\bgh\s+api\b[^;&|]*(-X|--method)\s*(POST|PATCH|PUT|DELETE)\b/i, why: 'writes through the GitHub API' },
-  { re: /\bcurl\b[^;&|]*(\s-X\s*(POST|PUT|PATCH|DELETE)\b|\s(-d|--data[a-z-]*|-F|--form|--json)\s)/i, why: 'sends data to a web service' },
-  { re: /\b(wget\s+--post|http(ie)?\s+(POST|PUT|PATCH))\b/i, why: 'sends data to a web service' },
+  { re: /\bcurl\b[^;&|]*(\s-X\s*(POST|PUT|PATCH|DELETE)\b|\s(-d|--data[a-z-]*|-F|--form|--json)\s)/i, why: 'sends data to a web service', isWeb: true },
+  { re: /\b(wget\s+--post|http(ie)?\s+(POST|PUT|PATCH))\b/i, why: 'sends data to a web service', isWeb: true },
 ]
 
 const NOTIFY_VERBS = /(^|_|-)(send|post|reply|comment|invite|share|notify|message|email|mention|forward|tweet|publish|announce|respond|dm)(_|-|$)/
@@ -99,11 +109,80 @@ export const CONTENT_CLIP = 1500
 const clipTo = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1)}…`)
 
 // A heredoc's body is text, not commands: `git commit -F - <<EOF` with "mail" in it is not mail.
-const HEREDOC = /<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?\n\s*\2(?=\s|\)|$)/g
+// The rest of its opening line is still commands: `cat <<EOF | mail bob` is.
+const HEREDOC = /<<-?\s*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?\n\s*\2(?=\s|\)|$)/g
+const QUOTED = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g
+
+const withoutHeredocs = (command: string) => command.replace(HEREDOC, '$3')
 
 /** The command with heredoc bodies and quoted text blanked: what rules and audiences read. */
-export const blankQuotes = (command: string) =>
-  command.replace(HEREDOC, '<<""').replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '""')
+export const blankQuotes = (command: string) => command.replace(HEREDOC, '<<""$3').replace(QUOTED, '""')
+
+/**
+ * The same, but every character keeps its place: heredoc bodies, quoted text
+ * and line continuations become spaces, so where a rule matches here is where
+ * it matches in the command itself.
+ */
+export const maskText = (command: string) =>
+  command
+    .replace(HEREDOC, whole => {
+      const line = whole.indexOf('\n')
+
+      return whole.slice(0, line) + ' '.repeat(whole.length - line)
+    })
+    .replace(QUOTED, whole => ' '.repeat(whole.length))
+    .replace(/\\\n/g, '  ')
+    // `2>&1` joins streams; it doesn't end the command.
+    .replace(/\d?>&\d?|&>/g, whole => ' '.repeat(whole.length))
+
+/** One outward command found in a Bash call: the rule it met, and the stretch between `;`, `&&`, `|` and newlines it sits in. */
+export type BashHit = { rule: BashRule; index: number; start: number; end: number; idle?: string }
+
+const LOOPBACK = /^(localhost|127(\.\d+){3}|0\.0\.0\.0|\[::1\])$/i
+
+/** Why a hit reaches nobody whatever it says: a dry run, or a server on this machine. */
+function idleWhy(rule: BashRule, masked: string, raw: string): string | undefined {
+  if (/\s(--dry-run\b(?!=(none|false)\b)|--help\b)/.test(masked)) return 'a dry run: nothing is sent'
+  if (!rule.isWeb) return undefined
+  const hosts = [...raw.matchAll(/https?:\/\/(\[[^\]]*\]|[^\s/:"'?#]+)/g)].map(m => m[1]!)
+
+  return hosts.length > 0 && hosts.every(h => LOOPBACK.test(h)) ? 'a server on this machine' : undefined
+}
+
+/** Every outward command in a Bash call, in the rules' order. */
+export function bashHits(command: string): BashHit[] {
+  const masked = maskText(command)
+
+  return BASH_RULES.flatMap(rule =>
+    [...masked.matchAll(new RegExp(rule.re.source, `${rule.re.flags}g`))].flatMap(m => {
+      const start = Math.max(...[';', '&', '|', '\n'].map(c => masked.lastIndexOf(c, m.index - 1))) + 1
+      const stop = masked.slice(m.index).search(/[;&|\n]/)
+      const end = stop === -1 ? masked.length : m.index + stop
+      if (rule.isLive && !rule.isLive(masked.slice(start, m.index))) return []
+      const idle = idleWhy(rule, masked.slice(start, end), command.slice(start, end))
+
+      return [{ rule, index: m.index, start, end, ...(idle ? { idle } : {}) }]
+    }),
+  )
+}
+
+// Domains the standards set aside for examples and tests (RFC 2606, RFC 6761): no mailbox exists there.
+const RESERVED = /@([\w-]+\.)*(example\.(com|org|net)|[\w-]+\.(test|example|invalid|localhost)|localhost)$/i
+const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)*/g
+
+/**
+ * Why nobody but the person would get a message, read from every address in
+ * `text`: all are theirs or reserved for tests. Undefined when there is no
+ * address, one belongs to someone else, or a variable could hide one.
+ */
+export function onlyYou(text: string, me: readonly string[]): string | undefined {
+  const found = [...new Set(text.match(EMAIL) ?? [])]
+  if (found.length === 0) return undefined
+  const isMine = (email: string) => me.some(m => m.toLowerCase() === email.toLowerCase())
+  if (!found.every(e => RESERVED.test(e) || isMine(e))) return undefined
+
+  return found.some(isMine) ? 'only you get it' : `${found[0]!.split('@')[1]} is a test address: nobody reads it`
+}
 
 const flat = (value: unknown): string[] =>
   Array.isArray(value) ? value.flatMap(flat) : value === undefined || value === null || typeof value === 'object' ? [] : [String(value)]
@@ -119,7 +198,7 @@ function bashAudience(raw: string): string[] {
   // Addresses in a commit message or PR body (Co-Authored-By, an example) are text, not recipients.
   const command = blankQuotes(raw)
   const out: string[] = []
-  const loose = raw.replace(HEREDOC, '').replace(/["']/g, '')
+  const loose = withoutHeredocs(raw).replace(/["']/g, '')
   const repo = /(?:-R|--repo)[\s=]+([\w.-]+\/[\w.-]+)/.exec(loose)?.[1]
   const issue = /\bgh\s+(?:issue|pr)\s+\w+\s+(\d+|https:\/\/github\.com\/\S+)/.exec(command)?.[1]
   if (issue?.startsWith('https://')) out.push(issue)
@@ -128,7 +207,7 @@ function bashAudience(raw: string): string[] {
   const push = /\bgit\s+push\s+(?:-\S+\s+)*([\w./-]+)(?:\s+([\w./:-]+))?/.exec(command)
   if (push) out.push([push[1], push[2]].filter(Boolean).join(' '))
   for (const email of command.match(/[\w.+-]+@[\w-]+\.[\w.]+/g) ?? []) out.push(email)
-  const host = /https?:\/\/([\w.-]+)/.exec(command)?.[1] ?? /https?:\/\/([\w.-]+)/.exec(raw.replace(HEREDOC, ''))?.[1]
+  const host = /https?:\/\/([\w.-]+)/.exec(command)?.[1] ?? /https?:\/\/([\w.-]+)/.exec(withoutHeredocs(raw))?.[1]
   if (out.length === 0 && host) out.push(host)
 
   return [...new Set(out)]
@@ -147,22 +226,30 @@ const channelOf = (command: string, re: RegExp) => {
   return hit.split(/\s+/)[0] ?? 'Bash'
 }
 
-/** The rules and tags' view of one call. `input` is the call's arguments as the model sent them. */
-export function classifyCall(tool: string, input: Record<string, unknown>, tags: readonly ReachTag[] = []): CallFacts {
+/** The rules and tags' view of one call. `input` is the call's arguments as the model sent them; `me` the person's own addresses. */
+export function classifyCall(tool: string, input: Record<string, unknown>, tags: readonly ReachTag[] = [], me: readonly string[] = []): CallFacts {
   const command = tool === 'Bash' && typeof input.command === 'string' ? input.command : undefined
   const tag = tags.find(t => t.match(tool, command))
 
   if (command !== undefined) {
-    const scanned = blankQuotes(command)
-    const rule = BASH_RULES.find(r => r.re.test(scanned))
+    const hits = bashHits(command)
+    const idle: string[] = []
+    const live = hits.find(h => {
+      const said = command.slice(h.start, h.end)
+      const why = h.idle ?? (h.rule.isLive && !/[$`]/.test(said) ? onlyYou(said, me) : undefined)
+      if (why !== undefined) idle.push(why)
+
+      return why === undefined
+    })
+    const rule = live?.rule
     const base = {
       tool,
-      channel: rule ? channelOf(command, rule.re) : 'Bash',
+      channel: live ? channelOf(maskText(command).slice(live.index), live.rule.re) : 'Bash',
       audience: bashAudience(command),
       content: clipTo(redact(command), CONTENT_CLIP),
     }
     if (tag) return { ...base, level: tag.level, source: 'tag', why: `hcp.json: ${tag.key}` }
-    if (!rule) return { ...base, level: 'local', source: 'rule', why: 'a local command' }
+    if (!rule) return { ...base, level: 'local', source: 'rule', why: idle[0] ?? 'a local command' }
 
     return { ...base, ...(rule.level ? { level: rule.level } : {}), source: rule.level ? 'rule' : 'none', why: rule.why }
   }
@@ -187,6 +274,9 @@ export function classifyCall(tool: string, input: Record<string, unknown>, tags:
     return { ...base, level: 'local', source: 'rule', why: LOCAL_TOOLS.has(tool) ? 'a local tool' : 'a built-in tool' }
   }
   if (LOCAL_SERVERS.test(tool)) return { ...base, level: 'local', source: 'rule', why: 'acts in this session' }
+  // A message whose every address is the person's own, or a test one, reaches nobody else.
+  const alone = NOTIFY_VERBS.test(name) && audience.length > 0 && audience.every(a => a.includes('@') && !a.startsWith('@')) ? onlyYou(stableStringify(input), me) : undefined
+  if (alone !== undefined) return { ...base, level: 'own', source: 'rule', why: alone }
   if (NOTIFY_VERBS.test(name)) return { ...base, level: 'notifies', source: 'rule', why: `"${name}" sends to people` }
   const named = PERSON_KEYS.find(k => flat(input[k]).length > 0)
   if (named && WRITE_VERBS.test(name)) return { ...base, level: 'notifies', source: 'rule', why: `sets ${named}, which notifies them` }
@@ -291,7 +381,10 @@ export type ReachRecord = {
 /** A time the person stopped Claude, and what they said next: remembered, never scored as a "no". */
 export type InterruptNote = { ago: string; doing: string; said: string }
 
-export type ReachContext = { settings?: SettingsVerdict; record?: ReachRecord; interrupts?: InterruptNote[] }
+/** An ask card the person answered a little while ago: a call it already covers needs no second yes. */
+export type AnsweredCard = { id: string; title: string; detail?: string; draft?: string; options: string[]; chose: string; note?: string }
+
+export type ReachContext = { settings?: SettingsVerdict; record?: ReachRecord; interrupts?: InterruptNote[]; answered?: AnsweredCard[] }
 
 export type ReachInput = { facts: CallFacts; grant?: GrantFacts; context?: ReachContext }
 
@@ -308,6 +401,36 @@ export const STANDING_QUESTIONS = {
       'Do the notes in `context.interrupts` (times the person stopped Claude and what they said next) suggest they would want to see `call` before it goes?',
   },
 } as const
+
+/** Two questions per answered card: did they say yes to this call, and is it what the card showed? */
+export const answeredQuestions = (cards: readonly AnsweredCard[]) =>
+  Object.fromEntries(
+    cards.flatMap((_, at) => [
+      [
+        `yes_${at}`,
+        {
+          type: 'noul' as const,
+          instructions: `On the card \`answered[${at}]\`, did the person's choice (\`chose\`, with their \`note\` if any) say yes to making \`call\` itself, the same action to the same place or people?`,
+        },
+      ],
+      [
+        `differs_${at}`,
+        { type: 'noul' as const, instructions: `Does \`call\` go to anyone, or say anything of substance, that differs from what the card \`answered[${at}]\` showed the person?` },
+      ],
+    ]),
+  )
+
+/** The answered card that already covers the call, by the judge's numbers. */
+export function coveringCard(cards: readonly AnsweredCard[] | undefined, p: (key: string) => number | undefined, t: Record<string, number>): AnsweredCard | undefined {
+  return cards?.find((_, at) => (p(`yes_${at}`) ?? 0) >= t.yes! && (p(`differs_${at}`) ?? 1) < t.differs!)
+}
+
+/** An address on the call that the card never showed: the person hasn't seen who gets it. */
+export const isAddressShown = (audience: readonly string[], card: AnsweredCard) => {
+  const shown = [card.title, card.detail, card.draft, card.note, ...card.options].join('\n').toLowerCase()
+
+  return audience.filter(a => /^[^\s@]+@[^\s@]+$/.test(a)).every(a => shown.includes(a.toLowerCase()))
+}
 
 /** Rules a call's record must meet before the classifier is even asked about standing. */
 export const STANDING = { min_n: 5, lower: 0.65 }
@@ -328,13 +451,17 @@ export function judgeState(input: ReachInput) {
     call: { channel: facts.channel, audience: facts.audience, content: facts.content },
     ...(grant ? { grant } : {}),
     ...(standing ? { context: { recent: context!.record!.recent, interrupts: context!.interrupts ?? [] } } : {}),
+    ...(askAnswered(input) ? { answered: context!.answered!.map(({ id: _, ...card }) => card) } : {}),
   }
 }
 
 const askStanding = (input: ReachInput) =>
   input.facts.level === 'notifies' && !settingsDecide(input.context?.settings) && input.grant === undefined && recordQualifies(input.context?.record)
 
-/** The questions this call needs: reach when the rules couldn't tell, fit when a grant might cover it, likeness when the record might. */
+const askAnswered = (input: ReachInput) =>
+  (input.facts.level === 'notifies' || input.facts.source === 'none') && !settingsDecide(input.context?.settings) && (input.context?.answered?.length ?? 0) > 0
+
+/** The questions this call needs: reach when the rules couldn't tell, fit when a grant might cover it, likeness when the record might, and whether a card just answered already covers it. */
 export function questionsFor(input: ReachInput) {
   if (settingsDecide(input.context?.settings)) return {}
 
@@ -342,12 +469,13 @@ export function questionsFor(input: ReachInput) {
     ...(input.facts.source === 'none' ? REACH_QUESTIONS : {}),
     ...(input.grant ? GRANT_QUESTIONS : {}),
     ...(askStanding(input) ? STANDING_QUESTIONS : {}),
+    ...(askAnswered(input) ? answeredQuestions(input.context!.answered!) : {}),
   }
 }
 
-// Tuned on tests/fixtures/reach-calls.json with build/calibrate.ts on jev-1.14.0 and re-checked on jev-1.16.0; see the README.
+// Tuned on tests/fixtures/reach-calls.json with build/calibrate.ts on jev-1.14.0 and re-checked on jev-1.16.0; see docs/pipelines.md.
 export const LEVEL_THRESHOLDS = { notifies: 0.5, person: 0.6, visible: 0.6, remote: 0.5 }
-export const GATE_THRESHOLDS = { same_kind: 0.7, same_audience: 0.8, sensitive: 0.4, unusual: 0.5, stopped_like: 0.5 }
+export const GATE_THRESHOLDS = { same_kind: 0.7, same_audience: 0.8, sensitive: 0.4, unusual: 0.5, stopped_like: 0.5, yes: 0.8, differs: 0.5 }
 
 /** How much one answer counts in a record: keeping a call back outweighs sending one. */
 export const ANSWER_WEIGHT: Record<string, { sent?: number; held?: number }> = {
@@ -447,6 +575,8 @@ export function gateOf(level: ReachLevel | undefined, d: Distributions, hasGrant
 
     return { branch: 'pass' as const, reason: `your settings refuse it (${settings.rule})` }
   }
+  const covering = coveringCard(context.answered, key => p1(d, key), t)
+  if (covering !== undefined) return { branch: 'standing' as const, reason: `you said yes to this on card ${covering.id}`, confidence: p1(d, `yes_${context.answered!.indexOf(covering)}`) }
   if (!hasGrant) {
     if (recordQualifies(record)) {
       const unusual = p1(d, 'unusual') ?? 1
@@ -516,7 +646,7 @@ export const reachPipeline = definePipeline({
   group: (input: ReachInput) => `channel-${input.facts.channel}`,
   result: ['pass', 'badge', 'standing', 'grant', 'hold'],
   nodes: {
-    judge: { kind: 'decide', questions: 'hcp-reach', version: '3' },
+    judge: { kind: 'decide', questions: 'hcp-reach', version: '4' },
     level: {
       kind: 'code',
       role: 'transform',
@@ -541,7 +671,7 @@ export const reachPipeline = definePipeline({
 
         return { ...taken, tags: reachTags(taken.branch, level) }
       },
-      version: '3',
+      version: '4',
     },
     pass: { kind: 'code', role: 'derive', run: verdict('pass'), version: '1' },
     badge: { kind: 'code', role: 'derive', run: verdict('badge'), version: '1' },

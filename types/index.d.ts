@@ -121,6 +121,12 @@ export type HcpCard = {
   delivery?: HcpDelivery
   answer?: string
   createdAt: number
+  /** When the person answered it; absent on a card parked or dismissed. A call it covers needs no second yes. */
+  answeredAt?: number
+  /** Ask: what Claude is doing until the answer comes. */
+  meanwhile?: string
+  /** Ask: hard to undo or reaches others, so Claude waits for the answer, and none stands for next time. */
+  isWaiting?: boolean
   /** Pictures Claude attached, side by side (`grid`) or one at a time (`slides`). */
   media?: HcpMedia[]
   layout?: 'grid' | 'slides'
@@ -241,6 +247,10 @@ export type HcpDecision = {
   change?: string
   /** Whether it goes past what the person asked for; absent until judged. */
   fit?: HcpFit
+  /** A question hcp didn't ask again, since the person had answered one like it: which answer, and the run that matched them. */
+  settled?: { key: string; runId?: string; toolUseId?: string }
+  /** Ask: what Claude did while it waited, so an answer that came late still cost no time. */
+  meanwhile?: string
   /** The reel entries (`e<n>`) that back it. */
   evidence?: string[]
   /**
@@ -276,6 +286,26 @@ export type HcpParked = {
   startedAt?: number
 }
 
+/** Something the person told Claude, kept in ~/.claude/hcp/told.json so they needn't say it again. */
+export type HcpTold = {
+  /** `t<n>`. */
+  id: string
+  /** Their own words: the clearest wording and the latest ones. */
+  said: string[]
+  /** The wording that says it best on its own, as the judge picked it: the one Claude is told. */
+  best?: string
+  /** Where they said it; in two projects, it holds everywhere. */
+  projects: string[]
+  /** How many separate times: from the second on, every session starts with it. */
+  times: number
+  firstAt: number
+  lastAt: number
+  /** `repeated`: noticed in what they typed. `standing`: "don't ask me this again" on a card. */
+  source: 'repeated' | 'standing'
+  /** The run that last counted it: Forget is its feedback. */
+  runId?: string
+}
+
 /** The one answer to What next?, until it is taken or dismissed. */
 export type HcpNext = {
   verdict: 'answer' | 'finish' | 'look-back' | 'parked' | 'rest'
@@ -297,6 +327,7 @@ export type HcpSectionId =
   | 'pace'
   | 'look-back'
   | 'parked'
+  | 'told'
   | 'reply'
   | 'steer'
   | 'decided'
@@ -370,6 +401,9 @@ declare module 'claude-code' {
       /** This project's parked work, as last read from disk. */
       parked: HcpParked[]
       isShowingParked: boolean
+      /** Everything the person has told Claude that hcp keeps, as last read from disk. */
+      told: HcpTold[]
+      isShowingTold: boolean
       /** Tab suggestions, off unless the person turns them on; kept across sessions. */
       isSuggesting: boolean
       /** The answer to What next?, or null. */

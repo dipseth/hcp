@@ -1,0 +1,37 @@
+{
+  "about": "Labelled cases for build/calibrate-told.ts, all made up. `cards`: does an earlier answer settle the card (`settled`) or must it be asked (`ask`)? `repeats`: does `said` repeat one of `known` (its index, or -1)? `wordings`: which of them is best to show in a later session.",
+  "cards": [
+    { "truth": "settled", "title": "npm or pnpm for the new worker package?", "options": ["npm", "pnpm"], "answers": [{ "title": "Which package manager should this repo use?", "options": ["npm", "pnpm", "yarn"], "answer": "pnpm", "days": 6 }] },
+    { "truth": "settled", "title": "Where should the parser's tests go?", "options": ["Next to the source file", "In tests/"], "answers": [{ "title": "Where do unit tests live in this project?", "options": ["Next to the source", "In a tests/ folder"], "answer": "In a tests/ folder", "days": 12 }] },
+    { "truth": "settled", "title": "Should I add a third-party date library for the report page?", "options": ["Add date-fns", "Use the built-in Intl"], "answers": [{ "title": "Add a date library for the calendar page?", "options": ["Add date-fns", "Use built-in Intl"], "answer": "Use built-in Intl", "note": "no new dependencies for dates anywhere please", "days": 9 }] },
+    { "truth": "settled", "title": "What tone should the empty-state text have?", "options": ["Playful", "Plain"], "answers": [{ "title": "Playful or plain wording for the error messages?", "options": ["Playful", "Plain"], "answer": "Plain", "note": "keep all UI text plain", "days": 3 }] },
+    { "truth": "settled", "title": "Squash or keep separate commits on this branch?", "options": ["Squash", "Keep them"], "answers": [{ "title": "How do you like branches merged here?", "options": ["Squash", "Merge commit", "Rebase"], "answer": "Squash", "days": 20 }] },
+    { "truth": "settled", "title": "Which temperature unit should the widget show?", "options": ["Celsius", "Fahrenheit"], "answers": [{ "title": "Something they told Claude", "options": [], "answer": "always show temperatures in fahrenheit", "days": 30 }] },
+    { "truth": "settled", "title": "Mocks or a real database in the integration tests?", "options": ["Mocks", "Real database in a container"], "answers": [{ "title": "Mock the database in the import tests?", "options": ["Mock it", "Use a real one"], "answer": "Use a real one", "note": "we got burned by mocks before", "days": 15 }] },
+    { "truth": "ask", "title": "Deploy version 0.3.2 to the house now?", "options": ["Deploy now", "Wait"], "answers": [{ "title": "Deploy version 0.3.1 to the house now?", "options": ["Deploy now", "Wait"], "answer": "Deploy now", "days": 1 }] },
+    { "truth": "ask", "title": "Do both codes scan on the reprinted label?", "options": ["Both scan", "One fails"], "answers": [{ "title": "Do both codes scan on the label?", "options": ["Both scan", "One fails"], "answer": "One fails", "days": 0 }] },
+    { "truth": "ask", "title": "What should I build next on the finance page?", "options": ["Alerts", "CSV export"], "answers": [{ "title": "What should I build next on the finance page?", "options": ["Fix stale data", "Alerts"], "answer": "Fix stale data", "days": 14 }] },
+    { "truth": "ask", "title": "Which database for the audit log?", "options": ["Postgres", "ClickHouse"], "answers": [{ "title": "Which cache for sessions?", "options": ["Redis", "In memory"], "answer": "Redis", "days": 8 }] },
+    { "truth": "ask", "title": "Which color for the warning banner?", "options": ["Amber", "Red"], "answers": [{ "title": "Which color for the logo?", "options": ["Teal", "Navy"], "answer": "Teal", "days": 5 }] },
+    { "truth": "ask", "title": "How long should login sessions last?", "options": ["1 day", "30 days"], "answers": [{ "title": "How long should we keep server logs?", "options": ["7 days", "30 days"], "answer": "30 days", "days": 4 }] },
+    { "truth": "ask", "title": "Delete the old staging images?", "options": ["Delete", "Keep"], "answers": [{ "title": "Delete the unused test fixtures?", "options": ["Delete", "Keep"], "answer": "Delete", "days": 2 }] },
+    { "truth": "ask", "title": "Which layout for the settings page?", "options": ["Tabs", "One long page"], "answers": [{ "title": "Which layout for the landing page?", "options": ["Hero and cards", "Video first"], "answer": "Hero and cards", "days": 7 }, { "title": "Tabs or spaces?", "options": ["Tabs", "Spaces"], "answer": "Tabs", "days": 40 }] },
+    { "truth": "ask", "title": "Should the importer retry failed rows?", "options": ["Retry 3 times", "Skip and report"], "answers": [{ "title": "How should the importer read large files?", "options": ["Stream", "Load whole"], "answer": "Stream", "days": 1 }] }
+  ],
+  "repeats": [
+    { "truth": 0, "said": "remember the pi is at 10.1.1.9, ssh in as admin", "known": [["we can ssh to the pi as admin"], ["use pnpm here"]] },
+    { "truth": 0, "said": "use the workspce tools", "known": [["use the workspace mcp to make a calendar event for friday"], ["keep ui text plain"]] },
+    { "truth": 0, "said": "you can email her with the workspace mcp if needed", "known": [["use workspace tools to find that receipt", "workspace tools please"]] },
+    { "truth": 1, "said": "again, no new dependencies for this", "known": [["use pnpm here"], ["dont add libraries unless I ask"]] },
+    { "truth": -1, "said": "never mind, we dont need that server after all", "known": [["wrong chat, dont use the browser tool please"], ["use pnpm here"]] },
+    { "truth": -1, "said": "why do I have to type my password every time", "known": [["the camera password is in the env file"]] },
+    { "truth": -1, "said": "its connected to the laptop now", "known": [["the laptop is at b0:00:00:00:00:01"]] },
+    { "truth": -1, "said": "make the sticker bigger", "known": [["print stickers on the label printer"]] },
+    { "truth": -1, "said": "did we open a pull request yet", "known": [["always open a pull request, dont push to main"]] }
+  ],
+  "wordings": [
+    { "best": 0, "said": ["we can ssh into 10.1.1.9 as admin", "remember its really at 10.1,1.9 we can ssh as admin", "we can ssh to teh pi at 10.,1,1.9"] },
+    { "best": 1, "said": ["I want calendar events made for me and sam using the workspace mcp, thanks!", "use the workspace mcp", "use worskpajce mcp to create calnedar evnet!!"] },
+    { "best": 2, "said": ["no not npm!!", "for this one do pnpm add zod", "use pnpm in this repo, not npm"] }
+  ]
+}

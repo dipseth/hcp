@@ -5,18 +5,24 @@
 
 import type { ElementTable, RenderChildren, RenderNode, RenderSurface } from 'claude-code'
 
-import type { HcpCard, HcpDecision, HcpDelivery, HcpEvidence, HcpFit, HcpGrant, HcpLink, HcpLookBack, HcpMedia, HcpMode, HcpNext, HcpOutward, HcpParked, HcpScheduled } from '../types'
+import type { HcpCard, HcpDecision, HcpDelivery, HcpEvidence, HcpFit, HcpGrant, HcpLink, HcpLookBack, HcpMedia, HcpMode, HcpNext, HcpOutward, HcpParked, HcpScheduled, HcpTold } from '../types'
 import { KIND_ICON } from './evidence'
 import { drawnSections } from './layout'
 import type { Layout, SectionId } from './layout'
 import { clip, labels, services } from './model'
 import type { ReachChoice } from './model'
 import type { SteerDef } from './steers'
+import { isEverywhere, wordsOf } from './told'
 
 export type Actions = {
   pick: (id: string, value: string) => void
   draft: (id: string, text: string) => void
   answer: (id: string, delivery: HcpDelivery, note?: string) => void
+  /** Send, and keep the answer for next time: Claude won't ask it again in this project. */
+  answerForGood: (id: string) => void
+  /** What the person has told Claude: show it, or let one go. */
+  toggleTold: () => void
+  forgetTold: (id: string) => void
   dismiss: (id: string) => void
   fill: (id: string) => void
   runFix: (id: string) => void
@@ -129,6 +135,9 @@ export type Snapshot = {
   /** Parked and not started yet, newest first. */
   parked: HcpParked[]
   isShowingParked: boolean
+  /** What this project's sessions start with: things said more than once, and standing answers. */
+  told: HcpTold[]
+  isShowingTold: boolean
   isSuggesting: boolean
   next: HcpNext | null
   lookBack: HcpLookBack | null
@@ -751,6 +760,7 @@ export function cardView(els: ElementTable, card: HcpCard, act: Actions, ctx: Ca
           {big(els, '✓ Noted · no reply')}
         </Button>
         {!beyond && later}
+        {!beyond && !card.isWaiting && <Button key={`${id}-good`} label="Send · don't ask me this again" dimColor onPress={() => act.answerForGood(id)} />}
         {!beyond && <Button key={`${id}-park`} label="🅿 Park" dimColor onPress={() => act.park(id)} />}
       </Box>
     ) : card.kind === 'share' ? (
@@ -808,6 +818,9 @@ export function cardView(els: ElementTable, card: HcpCard, act: Actions, ctx: Ca
       {linksRow(els, id, card.links, act)}
       {card.draft && <Markdown text={card.draft} />}
       {mediaBlock(els, card, act, ctx)}
+      {card.kind === 'ask' && (card.isWaiting || card.meanwhile) && (
+        <Text dimColor>{card.isWaiting ? 'Until you answer, Claude waits.' : `Until you answer: ${card.meanwhile}`}</Text>
+      )}
       {blindLine}
       {options}
       {hints.map(o => (
@@ -827,6 +840,24 @@ export function cardView(els: ElementTable, card: HcpCard, act: Actions, ctx: Ca
       )}
       {footer}
       {card.progress && <Text color={color}>{card.progress}</Text>}
+    </Box>
+  )
+}
+
+/** A question hcp answered from the person's own record: what it went with, and the way to be asked after all. */
+export function settledRow(els: ElementTable, d: HcpDecision, act: Actions) {
+  const { Box, Text, Button } = els
+
+  return (
+    <Box key={`settled-${d.id}`} flexDirection="row" flexWrap="wrap" gap={1}>
+      <Text dimColor>
+        ↩ Not asked again: {clip(d.title, 90)} → {clip(d.choice ?? '', 80)}
+      </Text>
+      {d.outcome === 'pending' || d.outcome === 'agreed' ? (
+        <Button key={`${d.id}-ask-me`} label="Ask me" plain dimColor onPress={() => act.disagree(d.id)} />
+      ) : (
+        <Text dimColor>· you changed it</Text>
+      )}
     </Box>
   )
 }
@@ -932,7 +963,30 @@ function parkedSection(els: ElementTable, s: Snapshot, act: Actions) {
             </Box>
           </Box>
         ))}
-      {s.isShowingParked && <Text dimColor>Left alone for three weeks, an item fades from the list.</Text>}
+      {s.isShowingParked && <Text dimColor>Left alone for three weeks, Claude's ideas fade from the list. What you parked stays.</Text>}
+    </Box>
+  )
+}
+
+/** A count, until the person opens it: what they needn't say again, in their own words. */
+function toldSection(els: ElementTable, s: Snapshot, act: Actions) {
+  if (s.told.length === 0) return null
+  const { Box, Text, Button } = els
+
+  return (
+    <Box flexDirection="column">
+      <Button key="told-toggle" label={`💡 ${s.told.length} you won't have to say again ${s.isShowingTold ? '▾' : '▸'}`} plain dimColor onPress={act.toggleTold} />
+      {s.isShowingTold &&
+        s.told.map(t => (
+          <Box key={`told-${t.id}`} flexDirection="row" flexWrap="wrap" gap={1}>
+            <Text>"{clip(wordsOf(t), 160)}"</Text>
+            <Text dimColor>
+              {t.source === 'standing' ? 'your standing answer' : `said ${t.times} times`} · {isEverywhere(t) ? 'every project' : s.project}
+            </Text>
+            <Button key={`${t.id}-forget`} label="Forget" plain dimColor onPress={() => act.forgetTold(t.id)} />
+          </Box>
+        ))}
+      {s.isShowingTold && <Text dimColor>Each new session starts with these, quoted as you typed them.</Text>}
     </Box>
   )
 }
@@ -1015,6 +1069,7 @@ export function inbox(els: ElementTable, s: Snapshot, act: Actions) {
     'pace': paceSection(els, s, act, section),
     'look-back': lookBackSection(els, s, act, section),
     'parked': parkedSection(els, s, act),
+    'told': toldSection(els, s, act),
     'reply': (<Box flexDirection="column">
         {section("Reply to Claude's last message")}
         <Box flexDirection="row" flexWrap="wrap" gap={1}>
